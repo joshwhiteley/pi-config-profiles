@@ -1,0 +1,68 @@
+{
+  "name": "pi-config-profiles",
+  "version": "0.1.0",
+  "description": "Save and switch private full-config profiles in Pi and OMP.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Josh Whiteley",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/joshwhiteley/pi-config-profiles.git"
+  },
+  "homepage": "https://github.com/joshwhiteley/pi-config-profiles#readme",
+  "bugs": {
+    "url": "https://github.com/joshwhiteley/pi-config-profiles/issues"
+  },
+  "keywords": [
+    "pi-package",
+    "pi",
+    "omp",
+    "pi-extension",
+    "config-profiles",
+    "model-config"
+  ],
+  "files": [
+    "extensions",
+    "src",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "exports": {
+    ".": "./extensions/index.ts"
+  },
+  "pi": {
+    "extensions": [
+      "./extensions/index.ts"
+    ]
+  },
+  "omp": {
+    "extensions": [
+      "./extensions/index.ts"
+    ]
+  },
+  "scripts": {
+    "test": "tsx --test",
+    "typecheck": "tsc --noEmit",
+    "check": "npm run typecheck && npm test",
+    "pack:check": "npm pack --dry-run"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "yaml": "2.9.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "0.80.6",
+    "@types/node": "26.1.1",
+    "tsx": "4.23.0",
+    "typescript": "7.0.2"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
