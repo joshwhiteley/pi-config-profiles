@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import {
   chmod,
+  lstat,
   mkdir,
   mkdtemp,
   readFile,
@@ -596,4 +597,56 @@ test("preserves prior recovery entries when a later recovery metadata write fail
     [prior.id],
   );
   assert.equal(recoveries[0]?.text, storedSnapshot.text);
+});
+
+test("clears an existing applied state by removing its persisted state file", async (t) => {
+  const { root, store } = await temporaryStore(t);
+  const storedSnapshot = snapshot("pi", exactPiSource("clear-existing-state"));
+  await store.writeState({
+    schemaVersion: 1,
+    profileName: "codex",
+    appliedSha256: storedSnapshot.sha256,
+    appliedAt: "2026-07-10T12:36:00.000Z",
+  });
+
+  await store.clearState();
+
+  assert.equal(await store.readState(), undefined);
+  await assert.rejects(() => stat(join(root, "state.json")), { code: "ENOENT" });
+});
+
+test("clears an absent applied state idempotently", async (t) => {
+  const { store } = await temporaryStore(t);
+
+  await store.clearState();
+  await store.clearState();
+
+  assert.equal(await store.readState(), undefined);
+});
+
+test("refuses a symbolic-link state path while leaving its target untouched", async (t) => {
+  const { root, store } = await temporaryStore(t);
+  const statePath = join(root, "state.json");
+  const outsideStatePath = join(root, "outside-state.json");
+  const outsideText = `${OUTSIDE_SENTINEL}:symlinked-state`;
+  await writeFile(outsideStatePath, outsideText);
+  if (!(await createSymlinkOrSkip(t, outsideStatePath, statePath, "file"))) return;
+
+  await assert.rejects(() => store.clearState(), /regular file|symbolic link|symlink/i);
+
+  assert.equal(await readFile(outsideStatePath, "utf8"), outsideText);
+  assert.equal((await lstat(statePath)).isSymbolicLink(), true);
+});
+
+test("refuses a non-regular state path while leaving its contents untouched", async (t) => {
+  const { root, store } = await temporaryStore(t);
+  const statePath = join(root, "state.json");
+  const nestedSentinelPath = join(statePath, "outside-sentinel.txt");
+  await mkdir(statePath);
+  await writeFile(nestedSentinelPath, OUTSIDE_SENTINEL);
+
+  await assert.rejects(() => store.clearState(), /regular file|invalid managed file/i);
+
+  assert.equal(await readFile(nestedSentinelPath, "utf8"), OUTSIDE_SENTINEL);
+  assert.equal((await stat(statePath)).isDirectory(), true);
 });

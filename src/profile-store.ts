@@ -1,6 +1,14 @@
 import { createHash, randomUUID } from "node:crypto";
-import { constants } from "node:fs";
-import { lstat, mkdir, open, readdir, realpath, rm } from "node:fs/promises";
+import { constants, type Stats } from "node:fs";
+import {
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  realpath,
+  rm,
+  type FileHandle,
+} from "node:fs/promises";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 
 import { atomicWriteFile } from "./atomic-write.js";
@@ -356,6 +364,10 @@ export class ProfileStore {
     await this.writePrivateFile(this.insideRoot("state.json"), jsonLine(persistedState));
   }
 
+  async clearState(): Promise<void> {
+    await this.removeManagedFile(this.insideRoot("state.json"), true);
+  }
+
   async matchActiveHash(activeSha256: string): Promise<string | undefined> {
     for (const metadata of await this.list()) {
       if (metadata.sha256 !== activeSha256) continue;
@@ -410,7 +422,7 @@ export class ProfileStore {
     const safePath = await this.assertManagedDirectory(path);
     if (process.platform === "win32") return;
 
-    let handle: Awaited<ReturnType<typeof open>> | undefined;
+    let handle: FileHandle | undefined;
     try {
       handle = await open(
         safePath,
@@ -614,7 +626,7 @@ export class ProfileStore {
       throw new Error(`Invalid ${label}: expected a regular file (non-symbolic) at ${path}`);
     }
 
-    let handle: Awaited<ReturnType<typeof open>> | undefined;
+    let handle: FileHandle | undefined;
     try {
       const noFollow = process.platform === "win32" ? 0 : constants.O_NOFOLLOW;
       handle = await open(safePath, constants.O_RDONLY | noFollow);
@@ -657,7 +669,7 @@ export class ProfileStore {
   private async removeManagedFile(path: string, force: boolean): Promise<void> {
     const safeParent = await this.assertManagedDirectory(dirname(path));
     const safePath = resolve(safeParent, basename(path));
-    let information: Awaited<ReturnType<typeof lstat>>;
+    let information: Stats;
     try {
       information = await lstat(safePath);
     } catch (error) {
@@ -665,7 +677,9 @@ export class ProfileStore {
       throw error;
     }
     if (!information.isFile() || information.isSymbolicLink()) {
-      throw new Error(`Refusing to remove invalid managed file: ${path}`);
+      throw new Error(
+        `Refusing to remove invalid managed file: expected a regular file (non-symbolic) at ${path}`,
+      );
     }
 
     await this.assertManagedDirectory(dirname(path));

@@ -7,10 +7,13 @@ import { validateProfileName, type ProfileStore } from "./profile-store.js";
 import type { ResolvedRuntime } from "./runtime-resolver.js";
 import type {
   AppliedState,
+  ApplyResult,
   ConfigSnapshot,
   LiveTarget,
-  RuntimeKind,
+  RecoveryEntry,
 } from "./types.js";
+
+export type { ApplyResult } from "./types.js";
 
 export interface LiveRuntime<ModelT> {
   resolveModel(provider: string, modelId: string): ModelT | undefined;
@@ -21,14 +24,6 @@ export interface LiveRuntime<ModelT> {
   setThinkingLevel(level: string): void;
 }
 
-export interface ApplyResult {
-  runtime: RuntimeKind;
-  activePath: string;
-  liveTarget: LiveTarget;
-  recoveryId: string;
-  appliedSha256: string;
-  restartRequired: true;
-}
 
 interface ApplySource {
   profileName?: string;
@@ -56,6 +51,7 @@ interface ApplyFailure {
   recoveryPath?: string;
   diskRollback?: string;
   liveRollback?: readonly string[];
+  stateRollback?: string;
 }
 
 export class ProfileApplyError extends Error {
@@ -63,11 +59,15 @@ export class ProfileApplyError extends Error {
   readonly recoveryPath: string | undefined;
   readonly diskRollbackFailure: string | undefined;
   readonly liveRollbackFailures: readonly string[];
+  readonly stateRollbackFailure: string | undefined;
 
   constructor(failure: ApplyFailure) {
     const parts = [`Profile apply failed. Primary failure: ${failure.primary}`];
     if (failure.diskRollback !== undefined) {
       parts.push(`Disk rollback failure: ${failure.diskRollback}`);
+    }
+    if (failure.stateRollback !== undefined) {
+      parts.push(`State rollback failure: ${failure.stateRollback}`);
     }
     for (const liveFailure of failure.liveRollback ?? []) {
       parts.push(`Live rollback failure: ${liveFailure}`);
@@ -80,6 +80,7 @@ export class ProfileApplyError extends Error {
     this.primaryFailure = failure.primary;
     this.recoveryPath = failure.recoveryPath;
     this.diskRollbackFailure = failure.diskRollback;
+    this.stateRollbackFailure = failure.stateRollback;
     this.liveRollbackFailures = failure.liveRollback ?? [];
   }
 }
@@ -89,46 +90,135 @@ export class ProfileTransaction<ModelT> {
 
   async apply(candidate: ConfigSnapshot, source: ApplySource): Promise<ApplyResult> {
     const redactions = new Set<string>();
-    let parsedCandidate: ParsedConfig;
-    let liveTarget: LiveTarget;
-    let candidateModel: ModelT;
+    if (
+      typeof candidate === "object" &&
+      candidate !== null &&
+      typeof candidate.text === "string"
+    ) {
+      redactions.add(candidate.text);
+    }
 
     try {
       this.validateSource(source);
-      parsedCandidate = this.validateCandidate(candidate);
-      collectStringValues(parsedCandidate, redactions);
-      redactions.add(candidate.text);
-      liveTarget = this.deriveTarget(parsedCandidate, candidate.liveTarget);
-      candidateModel = this.resolveModel(liveTarget);
-      const apiKey = await this.dependencies.liveRuntime.getApiKey(candidateModel);
-      if (apiKey === undefined || apiKey.trim().length === 0) {
-        throw new Error("The selected model is not authenticated.");
-      }
+      this.assertCandidateSnapshot(candidate);
     } catch (error) {
       throw this.applyError(error, redactions);
     }
 
-    const previousModel = this.dependencies.liveRuntime.getCurrentModel();
-    const previousThinkingLevel = this.dependencies.liveRuntime.getThinkingLevel();
+    if (source.recoveryId !== undefined) {
+      let namedRecovery: RecoveryEntry;
+      try {
+        namedRecovery = await this.dependencies.store.readRecovery(source.recoveryId);
+      } catch {
+        throw this.applyError(
+          new Error("Named recovery source is missing or invalid."),
+          redactions,
+        );
+      }
+      if (
+        namedRecovery.metadata.runtime !== candidate.runtime ||
+        namedRecovery.metadata.fileName !== candidate.fileName ||
+        namedRecovery.metadata.sha256 !== candidate.sha256 ||
+        namedRecovery.text !== candidate.text
+      ) {
+        throw this.applyError(
+          new Error("Candidate snapshot does not match the named recovery source."),
+          redactions,
+        );
+      }
+    }
+
+    let parsedCandidate: ParsedConfig;
+    try {
+      parsedCandidate = this.dependencies.adapter.parse(candidate.text);
+    } catch {
+      throw this.applyError(
+        new Error("Candidate configuration could not be parsed."),
+        redactions,
+      );
+    }
+    collectStringValues(parsedCandidate, redactions);
+
+    let liveTarget: LiveTarget;
+    try {
+      liveTarget = this.deriveTarget(parsedCandidate, candidate.liveTarget);
+    } catch {
+      throw this.applyError(
+        new Error("Candidate live target derivation failed."),
+        redactions,
+      );
+    }
+
+    let candidateModel: ModelT;
+    try {
+      candidateModel = this.resolveModel(liveTarget);
+    } catch {
+      throw this.applyError(new Error("Model resolution failed."), redactions);
+    }
+
+    let apiKey: string | undefined;
+    try {
+      apiKey = await this.dependencies.liveRuntime.getApiKey(candidateModel);
+    } catch {
+      throw this.applyError(new Error("Model authentication failed."), redactions);
+    }
+    if (apiKey === undefined || apiKey.trim().length === 0) {
+      throw this.applyError(
+        new Error("The selected model is not authenticated."),
+        redactions,
+      );
+    }
 
     let originalBytes: Buffer;
     let originalText: string;
-    let originalMode: number;
     try {
       originalBytes = await readFile(this.dependencies.activePath);
       originalText = originalBytes.toString("utf8");
-      originalMode = await this.dependencies.readFileMode(this.dependencies.activePath);
-      redactions.add(originalText);
-      try {
-        collectStringValues(this.dependencies.adapter.parse(originalText), redactions);
-      } catch {
-        // The exact active source is still recoverable even when it cannot be parsed.
-      }
-    } catch (error) {
-      throw this.applyError(error, redactions);
+    } catch {
+      throw this.applyError(
+        new Error("Active configuration could not be read."),
+        redactions,
+      );
+    }
+    redactions.add(originalText);
+    try {
+      collectStringValues(this.dependencies.adapter.parse(originalText), redactions);
+    } catch {
+      // The exact active source is still recoverable even when it cannot be parsed.
     }
 
-    let recovery: Awaited<ReturnType<ProfileStore["writeRecovery"]>>;
+    let originalMode: number;
+    try {
+      originalMode = await this.dependencies.readFileMode(this.dependencies.activePath);
+    } catch {
+      throw this.applyError(new Error("Active file mode could not be read."), redactions);
+    }
+
+    let previousModel: ModelT | undefined;
+    try {
+      previousModel = this.dependencies.liveRuntime.getCurrentModel();
+    } catch {
+      throw this.applyError(new Error("Current live model could not be read."), redactions);
+    }
+
+    let previousThinkingLevel: string | undefined;
+    try {
+      previousThinkingLevel = this.dependencies.liveRuntime.getThinkingLevel();
+    } catch {
+      throw this.applyError(
+        new Error("Current thinking level could not be read."),
+        redactions,
+      );
+    }
+
+    let previousState: AppliedState | undefined;
+    try {
+      previousState = await this.dependencies.store.readState();
+    } catch {
+      throw this.applyError(new Error("Applied state could not be read."), redactions);
+    }
+
+    let recovery: RecoveryEntry;
     try {
       recovery = await this.dependencies.store.writeRecovery({
         runtime: this.dependencies.resolved.kind,
@@ -152,6 +242,7 @@ export class ProfileTransaction<ModelT> {
 
     let modelMutationAttempted = false;
     let thinkingMutationAttempted = false;
+    let stateMutationAttempted = false;
     try {
       modelMutationAttempted = true;
       if (!(await this.dependencies.liveRuntime.setModel(candidateModel))) {
@@ -168,6 +259,7 @@ export class ProfileTransaction<ModelT> {
         appliedSha256: candidate.sha256,
         appliedAt: new Date().toISOString(),
       };
+      stateMutationAttempted = true;
       await this.dependencies.store.writeState(state);
     } catch (error) {
       const diskRollback = await this.rollbackDisk(originalBytes, originalMode, redactions);
@@ -178,7 +270,17 @@ export class ProfileTransaction<ModelT> {
         thinkingMutationAttempted,
         redactions,
       );
-      throw this.applyError(error, redactions, recovery.path, diskRollback, liveRollback);
+      const stateRollback = stateMutationAttempted
+        ? await this.rollbackState(previousState, redactions)
+        : undefined;
+      throw this.applyError(
+        error,
+        redactions,
+        recovery.path,
+        diskRollback,
+        liveRollback,
+        stateRollback,
+      );
     }
 
     return {
@@ -206,7 +308,7 @@ export class ProfileTransaction<ModelT> {
     }
   }
 
-  private validateCandidate(candidate: ConfigSnapshot): ParsedConfig {
+  private assertCandidateSnapshot(candidate: ConfigSnapshot): void {
     if (
       typeof candidate !== "object" ||
       candidate === null ||
@@ -218,7 +320,6 @@ export class ProfileTransaction<ModelT> {
     ) {
       throw new Error("Invalid profile snapshot.");
     }
-    return this.dependencies.adapter.parse(candidate.text);
   }
 
   private deriveTarget(parsed: ParsedConfig, captured?: LiveTarget): LiveTarget {
@@ -285,18 +386,47 @@ export class ProfileTransaction<ModelT> {
         }
       }
     }
-    if (thinkingMutationAttempted) {
+
+    if (modelMutationAttempted || thinkingMutationAttempted) {
       if (previousThinkingLevel === undefined) {
         failures.push("No prior thinking level was available to restore.");
       } else {
-        try {
-          this.dependencies.liveRuntime.setThinkingLevel(previousThinkingLevel);
-        } catch (error) {
-          failures.push(describeError(error, redactions));
+        let shouldRestoreThinking = thinkingMutationAttempted;
+        if (!shouldRestoreThinking) {
+          try {
+            shouldRestoreThinking =
+              this.dependencies.liveRuntime.getThinkingLevel() !== previousThinkingLevel;
+          } catch {
+            failures.push("Current thinking level could not be read during rollback.");
+            shouldRestoreThinking = true;
+          }
+        }
+        if (shouldRestoreThinking) {
+          try {
+            this.dependencies.liveRuntime.setThinkingLevel(previousThinkingLevel);
+          } catch (error) {
+            failures.push(describeError(error, redactions));
+          }
         }
       }
     }
     return failures;
+  }
+
+  private async rollbackState(
+    previousState: AppliedState | undefined,
+    redactions: ReadonlySet<string>,
+  ): Promise<string | undefined> {
+    try {
+      if (previousState === undefined) {
+        await this.dependencies.store.clearState();
+      } else {
+        await this.dependencies.store.writeState(previousState);
+      }
+      return undefined;
+    } catch (error) {
+      return describeError(error, redactions);
+    }
   }
 
   private applyError(
@@ -305,12 +435,14 @@ export class ProfileTransaction<ModelT> {
     recoveryPath?: string,
     diskRollback?: string,
     liveRollback?: readonly string[],
+    stateRollback?: string,
   ): ProfileApplyError {
     return new ProfileApplyError({
       primary: describeError(primary, redactions),
       ...(recoveryPath === undefined ? {} : { recoveryPath }),
       ...(diskRollback === undefined ? {} : { diskRollback }),
       ...(liveRollback === undefined || liveRollback.length === 0 ? {} : { liveRollback }),
+      ...(stateRollback === undefined ? {} : { stateRollback }),
     });
   }
 }

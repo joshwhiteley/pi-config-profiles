@@ -6,6 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { atomicWriteFile } from "../src/atomic-write.js";
+import type { ConfigAdapter } from "../src/adapters.js";
 import { createSnapshot, PI_ADAPTER } from "../src/adapters.js";
 import { ProfileStore } from "../src/profile-store.js";
 import type { ResolvedRuntime } from "../src/runtime-resolver.js";
@@ -14,7 +15,7 @@ import {
   ProfileTransaction,
   type LiveRuntime,
 } from "../src/transaction.js";
-import type { AppliedState, ConfigSnapshot } from "../src/types.js";
+import type { AppliedState, ApplyResult, ConfigSnapshot } from "../src/types.js";
 
 const SECRET_SENTINEL = "SECRET_SENTINEL_must_not_escape_transaction_errors";
 const fixedTime = new Date("2026-07-10T14:00:00.000Z");
@@ -65,11 +66,23 @@ class RecordingStore extends ProfileStore {
   }
 }
 
+class CommitThenThrowStateStore extends RecordingStore {
+  failAfterStateWrite: Error | undefined;
+
+  override async writeState(state: AppliedState): Promise<void> {
+    await super.writeState(state);
+    const failure = this.failAfterStateWrite;
+    this.failAfterStateWrite = undefined;
+    if (failure !== undefined) throw failure;
+  }
+}
+
 class FakeLiveRuntime implements LiveRuntime<LiveModel> {
   currentModel: LiveModel | undefined;
   thinkingLevel: string | undefined;
   failSetModel: ((model: LiveModel) => Error | undefined) | undefined;
   failSetThinking: ((level: string) => Error | undefined) | undefined;
+  resetThinkingOnModelChange = false;
 
   private readonly models = new Map<string, LiveModel>();
   private readonly apiKeys = new Map<LiveModel, string | undefined>();
@@ -110,11 +123,13 @@ class FakeLiveRuntime implements LiveRuntime<LiveModel> {
   async setModel(model: LiveModel): Promise<boolean> {
     this.events.push(`live-set-model:${model.name}`);
     const failure = this.failSetModel?.(model);
+    this.currentModel = model;
+    if (this.resetThinkingOnModelChange) {
+      this.thinkingLevel = undefined;
+    }
     if (failure !== undefined) {
-      this.currentModel = model;
       throw failure;
     }
-    this.currentModel = model;
     return true;
   }
 
@@ -137,6 +152,7 @@ interface ActiveWriteControl {
   primaryFailure: Error | undefined;
   rollbackFailure: Error | undefined;
   calls: number;
+  primaryFailureAfterWrite: Error | undefined;
 }
 
 interface Fixture {
@@ -170,7 +186,12 @@ function configText(modelId: string, thinkingLevel: string, label: string): stri
   ].join("\n");
 }
 
-async function temporaryFixture(t: test.TestContext): Promise<Fixture> {
+type StoreFactory = (root: string, events: string[]) => RecordingStore;
+
+async function temporaryFixture(
+  t: test.TestContext,
+  createStore: StoreFactory = (root, events) => new RecordingStore(root, events),
+): Promise<Fixture> {
   const workspace = await mkdtemp(join(tmpdir(), "pi-config-profiles-transaction-"));
   t.after(async () => {
     await rm(workspace, { recursive: true, force: true });
@@ -192,7 +213,7 @@ async function temporaryFixture(t: test.TestContext): Promise<Fixture> {
   const live = new FakeLiveRuntime(events, oldModel, "minimal");
   live.addModel(oldModel.provider, oldModel.modelId, "old-key");
 
-  const store = new RecordingStore(join(workspace, "profile-store"), events);
+  const store = createStore(join(workspace, "profile-store"), events);
   await store.initialize();
   const resolved: ResolvedRuntime = {
     kind: "pi",
@@ -205,6 +226,7 @@ async function temporaryFixture(t: test.TestContext): Promise<Fixture> {
     primaryFailure: undefined,
     rollbackFailure: undefined,
     calls: 0,
+    primaryFailureAfterWrite: undefined,
   };
   const atomicWrite: AtomicWriter = async (targetPath, content, options) => {
     if (targetPath === activePath) {
@@ -214,6 +236,13 @@ async function temporaryFixture(t: test.TestContext): Promise<Fixture> {
       if (failure !== undefined) throw failure;
     }
     await atomicWriteFile(targetPath, content, options);
+    if (
+      targetPath === activePath &&
+      writer.calls === 1 &&
+      writer.primaryFailureAfterWrite !== undefined
+    ) {
+      throw writer.primaryFailureAfterWrite;
+    }
   };
 
   return {
@@ -234,14 +263,44 @@ async function temporaryFixture(t: test.TestContext): Promise<Fixture> {
   };
 }
 
-function transaction(fixture: Fixture): ProfileTransaction<LiveModel> {
+interface TransactionOverrides {
+  readonly adapter?: ConfigAdapter;
+  readonly liveRuntime?: LiveRuntime<LiveModel>;
+  readonly readFileMode?: (path: string) => Promise<number>;
+}
+
+function liveRuntimeWith(
+  fixture: Fixture,
+  overrides: Partial<LiveRuntime<LiveModel>>,
+): LiveRuntime<LiveModel> {
+  return {
+    resolveModel: overrides.resolveModel ?? fixture.live.resolveModel.bind(fixture.live),
+    getApiKey: overrides.getApiKey ?? fixture.live.getApiKey.bind(fixture.live),
+    getCurrentModel:
+      overrides.getCurrentModel ?? fixture.live.getCurrentModel.bind(fixture.live),
+    getThinkingLevel:
+      overrides.getThinkingLevel ?? fixture.live.getThinkingLevel.bind(fixture.live),
+    setModel: overrides.setModel ?? fixture.live.setModel.bind(fixture.live),
+    setThinkingLevel:
+      overrides.setThinkingLevel ?? fixture.live.setThinkingLevel.bind(fixture.live),
+  };
+}
+
+function transaction(
+  fixture: Fixture,
+  overrides: TransactionOverrides = {},
+): ProfileTransaction<LiveModel> {
+  const readFileMode =
+    overrides.readFileMode ??
+    (async (path: string) => (await stat(path)).mode & 0o777);
+
   return new ProfileTransaction({
     resolved: fixture.resolved,
-    adapter: fixture.resolved.adapter,
+    adapter: overrides.adapter ?? fixture.resolved.adapter,
     store: fixture.store,
-    liveRuntime: fixture.live,
+    liveRuntime: overrides.liveRuntime ?? fixture.live,
     activePath: fixture.activePath,
-    readFileMode: async (path: string) => (await stat(path)).mode & 0o777,
+    readFileMode,
     atomicWrite: fixture.atomicWrite,
   });
 }
@@ -281,6 +340,32 @@ async function assertRedactedRejection(operation: () => Promise<unknown>): Promi
       false,
       "transaction errors must never expose profile source or secrets",
     );
+    return true;
+  });
+}
+
+async function assertStaticLocationRejection(
+  operation: () => Promise<unknown>,
+  rawMarker: string,
+  expectedLocation: RegExp,
+  sourceTexts: readonly string[],
+): Promise<void> {
+  await assert.rejects(operation, (error: unknown) => {
+    assert.ok(error instanceof ProfileApplyError);
+    assert.match(error.primaryFailure, expectedLocation);
+    assert.equal(
+      error.message.includes(rawMarker),
+      false,
+      "a dependency's raw error text must not be surfaced",
+    );
+    for (const sourceText of sourceTexts) {
+      assert.equal(
+        error.message.includes(sourceText),
+        false,
+        "transaction errors must not expose source configuration",
+      );
+    }
+    assert.equal(error.message.includes(SECRET_SENTINEL), false);
     return true;
   });
 }
@@ -392,14 +477,17 @@ test("switches an initial live model, persists applied state after success, and 
   const fixture = await temporaryFixture(t);
   const candidate = fixture.candidate();
 
-  const result = await transaction(fixture).apply(candidate, {
+  const result: ApplyResult = await transaction(fixture).apply(candidate, {
     profileName: "candidate-profile",
   });
 
-  assert.deepEqual(fixture.events.slice(0, 3), [
+  assert.deepEqual(fixture.events, [
     "preflight-auth",
     "recovery-write",
     "active-replace",
+    "live-set-model:candidate-model",
+    "live-set-thinking:high",
+    "state-write",
   ]);
   assert.equal(await readFile(fixture.activePath, "utf8"), candidate.text);
   await assertMode(fixture.activePath, originalMode);
@@ -572,6 +660,69 @@ test("rolls disk and live state back when applied-state persistence fails after 
   assert.equal((await fixture.store.listRecovery()).length, 1);
 });
 
+test("restores prior thinking after a model switch resets it and applied-state persistence fails", async (t) => {
+  const fixture = await temporaryFixture(t);
+  const priorState: AppliedState = {
+    schemaVersion: 1,
+    profileName: "before-implicit-thinking-reset",
+    appliedSha256: sha256("before-implicit-thinking-reset"),
+    appliedAt: "2026-07-10T14:04:00.000Z",
+  };
+  await fixture.store.writeState(priorState);
+  fixture.events.length = 0;
+  fixture.live.addModel("acme", "candidate-model", "candidate-key");
+  fixture.live.resetThinkingOnModelChange = true;
+  const candidateText = [
+    "{",
+    '  "defaultProvider": "acme",',
+    '  "defaultModel": "candidate-model",',
+    '  "nonLiveSetting": "implicit-thinking-reset-candidate",',
+    `  "credential": "${SECRET_SENTINEL}"`,
+    "}",
+    "",
+  ].join("\n");
+  const candidate = createSnapshot(fixture.resolved, candidateText);
+  assert.deepEqual(candidate.liveTarget, {
+    provider: "acme",
+    modelId: "candidate-model",
+  });
+  fixture.store.failStateWrite = new Error("state persistence failure");
+
+  let caught: unknown;
+  try {
+    await transaction(fixture).apply(candidate, { profileName: "candidate-profile" });
+  } catch (error) {
+    caught = error;
+  }
+
+  assert.ok(caught instanceof ProfileApplyError);
+  assert.equal(caught.message.includes(SECRET_SENTINEL), false);
+  assert.equal(caught.message.includes("implicit-thinking-reset-candidate"), false);
+  assert.equal(caught.message.includes("original-full-config"), false);
+  await assertExactActiveFile(fixture);
+  assert.equal(fixture.live.currentModel, fixture.oldModel);
+  assert.deepEqual(await fixture.store.readState(), priorState);
+  const recoveries = await fixture.store.listRecovery();
+  assert.equal(recoveries.length, 1);
+  assert.equal(recoveries[0]?.text, fixture.originalText);
+  const stateWrite = fixture.events.indexOf("state-write");
+  const rollbackDisk = fixture.events.indexOf("rollback-disk");
+  assert.ok(stateWrite > fixture.events.indexOf("active-replace"));
+  assert.ok(stateWrite > fixture.events.indexOf("live-set-model:candidate-model"));
+  assert.ok(rollbackDisk > stateWrite);
+  assert.ok(fixture.events.indexOf("live-set-model:old-model") > rollbackDisk);
+  assert.equal(
+    fixture.events.includes("live-set-thinking:high"),
+    false,
+    "the candidate has no explicit thinking level to apply",
+  );
+  assert.equal(
+    fixture.live.thinkingLevel,
+    "minimal",
+    "rollback must restore the prior thinking level that setModel reset implicitly",
+  );
+});
+
 test("restores a named recovery only after preflight, appends a recovery of the current active config, and reports no named profile state", async (t) => {
   const fixture = await temporaryFixture(t);
   const namedRecoverySnapshot = fixture.candidate("recovery-model", "ultra", "recovery-source");
@@ -602,4 +753,371 @@ test("restores a named recovery only after preflight, appends a recovery of the 
   assert.equal(restoredState.appliedSha256, namedRecoverySnapshot.sha256);
   assert.equal(restoredState.profileName, undefined);
   assert.equal(result.restartRequired, true);
+});
+
+interface RawDependencyFailureCase {
+  readonly name: string;
+  readonly echoedSource: "candidate" | "active";
+  readonly expectedLocation: RegExp;
+  readonly configure: (
+    fixture: Fixture,
+    rawError: string,
+  ) => TransactionOverrides;
+}
+
+for (const failureCase of [
+  {
+    name: "the candidate adapter parser echoes source text",
+    echoedSource: "candidate",
+    expectedLocation: /candidate.*(configuration|snapshot)|(configuration|snapshot).*candidate/i,
+    configure: (fixture, rawError) => ({
+      adapter: {
+        ...fixture.resolved.adapter,
+        parse: () => {
+          throw new Error(rawError);
+        },
+      },
+    }),
+  },
+  {
+    name: "the current-model getter echoes active source text",
+    echoedSource: "active",
+    expectedLocation: /(current|prior).*model|model.*(current|prior)/i,
+    configure: (fixture, rawError) => ({
+      liveRuntime: liveRuntimeWith(fixture, {
+        getCurrentModel: () => {
+          throw new Error(rawError);
+        },
+      }),
+    }),
+  },
+  {
+    name: "the thinking getter echoes active source text",
+    echoedSource: "active",
+    expectedLocation: /(current|prior).*thinking|thinking.*(current|prior)/i,
+    configure: (fixture, rawError) => ({
+      liveRuntime: liveRuntimeWith(fixture, {
+        getThinkingLevel: () => {
+          throw new Error(rawError);
+        },
+      }),
+    }),
+  },
+  {
+    name: "the active-mode reader echoes active source text",
+    echoedSource: "active",
+    expectedLocation: /active.*(mode|permission)|(mode|permission).*active/i,
+    configure: (_fixture, rawError) => ({
+      readFileMode: async () => {
+        throw new Error(rawError);
+      },
+    }),
+  },
+  {
+    name: "model resolution echoes candidate source text",
+    echoedSource: "candidate",
+    expectedLocation: /(resolve|resolution).*model|model.*(resolve|resolution)/i,
+    configure: (fixture, rawError) => ({
+      liveRuntime: liveRuntimeWith(fixture, {
+        resolveModel: () => {
+          throw new Error(rawError);
+        },
+      }),
+    }),
+  },
+  {
+    name: "model authentication echoes candidate source text",
+    echoedSource: "candidate",
+    expectedLocation: /auth/i,
+    configure: (fixture, rawError) => ({
+      liveRuntime: liveRuntimeWith(fixture, {
+        getApiKey: async () => {
+          throw new Error(rawError);
+        },
+      }),
+    }),
+  },
+] satisfies readonly RawDependencyFailureCase[]) {
+  test(`maps a raw dependency failure to a static location when ${failureCase.name}`, async (t) => {
+    const fixture = await temporaryFixture(t);
+    const candidate = fixture.candidate(
+      "redaction-candidate",
+      "high",
+      "redaction-candidate-source",
+    );
+    const echoedText =
+      failureCase.echoedSource === "candidate"
+        ? candidate.text
+        : fixture.originalText;
+    const rawMarker = `RAW_${failureCase.name.replaceAll(" ", "_")}`;
+
+    await assertStaticLocationRejection(
+      () =>
+        transaction(fixture, failureCase.configure(fixture, `${rawMarker}: ${echoedText}`)).apply(
+          candidate,
+          { profileName: "redaction-profile" },
+        ),
+      rawMarker,
+      failureCase.expectedLocation,
+      [candidate.text, fixture.originalText],
+    );
+
+    await assertNoPersistentTransactionEffects(fixture);
+  });
+}
+
+test("compensates an active replacement that commits before throwing with a second exact disk write", async (t) => {
+  const fixture = await temporaryFixture(t);
+  const priorState: AppliedState = {
+    schemaVersion: 1,
+    profileName: "before-uncertain-replacement",
+    appliedSha256: sha256("before-uncertain-replacement"),
+    appliedAt: "2026-07-10T14:05:00.000Z",
+  };
+  await fixture.store.writeState(priorState);
+  fixture.events.length = 0;
+  const candidate = fixture.candidate();
+  fixture.writer.primaryFailureAfterWrite = new Error(
+    `interrupted active replacement: ${candidate.text}`,
+  );
+
+  await assertRedactedRejection(() =>
+    transaction(fixture).apply(candidate, { profileName: "candidate-profile" }),
+  );
+
+  assert.equal(fixture.writer.calls, 2, "rollback must issue a second active-file write");
+  assert.deepEqual(fixture.events, [
+    "preflight-auth",
+    "recovery-write",
+    "active-replace",
+    "rollback-disk",
+  ]);
+  await assertExactActiveFile(fixture);
+  assert.deepEqual(await fixture.store.readState(), priorState);
+  assert.equal(fixture.live.currentModel, fixture.oldModel);
+  assert.equal(fixture.live.thinkingLevel, "minimal");
+  const recoveries = await fixture.store.listRecovery();
+  assert.equal(recoveries.length, 1);
+  assert.equal(recoveries[0]?.text, fixture.originalText);
+});
+
+test("restores the prior applied state when its candidate replacement commits before throwing", async (t) => {
+  const fixture = await temporaryFixture(
+    t,
+    (root, events) => new CommitThenThrowStateStore(root, events),
+  );
+  const committingStore = fixture.store as CommitThenThrowStateStore;
+  const priorState: AppliedState = {
+    schemaVersion: 1,
+    profileName: "before-state-replacement",
+    appliedSha256: sha256("before-state-replacement"),
+    appliedAt: "2026-07-10T14:06:00.000Z",
+  };
+  await fixture.store.writeState(priorState);
+  fixture.events.length = 0;
+  committingStore.failAfterStateWrite = new Error("state writer failed after commit");
+  const candidate = fixture.candidate();
+
+  await assertRedactedRejection(() =>
+    transaction(fixture).apply(candidate, { profileName: "candidate-profile" }),
+  );
+
+  await assertExactActiveFile(fixture);
+  assert.deepEqual(
+    await fixture.store.readState(),
+    priorState,
+    "the prior applied state must survive an uncertain candidate replacement",
+  );
+  assert.equal(fixture.live.currentModel, fixture.oldModel);
+  assert.equal(fixture.live.thinkingLevel, "minimal");
+  assert.equal((await fixture.store.listRecovery()).length, 1);
+});
+
+test("removes a candidate applied state that commits before throwing when no prior state existed", async (t) => {
+  const fixture = await temporaryFixture(
+    t,
+    (root, events) => new CommitThenThrowStateStore(root, events),
+  );
+  const committingStore = fixture.store as CommitThenThrowStateStore;
+  committingStore.failAfterStateWrite = new Error("state writer failed after commit");
+  const candidate = fixture.candidate();
+
+  await assertRedactedRejection(() =>
+    transaction(fixture).apply(candidate, { profileName: "candidate-profile" }),
+  );
+
+  await assertExactActiveFile(fixture);
+  assert.equal(
+    await fixture.store.readState(),
+    undefined,
+    "the candidate state must be removed when an initially absent state replacement is uncertain",
+  );
+  assert.equal(fixture.live.currentModel, fixture.oldModel);
+  assert.equal(fixture.live.thinkingLevel, "minimal");
+  assert.equal((await fixture.store.listRecovery()).length, 1);
+});
+
+test("rolls disk and live state back when setModel rejects after mutating the candidate model", async (t) => {
+  const fixture = await temporaryFixture(t);
+  const candidate = fixture.candidate();
+  const runtime = liveRuntimeWith(fixture, {
+    setModel: async (model) => {
+      await fixture.live.setModel(model);
+      return model === fixture.oldModel;
+    },
+  });
+
+  let caught: unknown;
+  try {
+    await transaction(fixture, { liveRuntime: runtime }).apply(candidate, {
+      profileName: "candidate-profile",
+    });
+  } catch (error) {
+    caught = error;
+  }
+
+  assert.ok(caught instanceof ProfileApplyError);
+  assert.match(caught.primaryFailure, /rejected the selected model/i);
+  await assertExactActiveFile(fixture);
+  assert.equal(fixture.live.currentModel, fixture.oldModel);
+  assert.equal(fixture.live.thinkingLevel, "minimal");
+  assert.equal(await fixture.store.readState(), undefined);
+  assert.equal((await fixture.store.listRecovery()).length, 1);
+  assert.deepEqual(fixture.events, [
+    "preflight-auth",
+    "recovery-write",
+    "active-replace",
+    "live-set-model:candidate-model",
+    "rollback-disk",
+    "live-set-model:old-model",
+  ]);
+});
+
+for (const priorLiveCase of [
+  {
+    name: "no prior model is available",
+    removePrior: (fixture: Fixture) => {
+      fixture.live.currentModel = undefined;
+    },
+    expectedFailure: "No prior live model was available to restore.",
+    assertResidual: (fixture: Fixture) => {
+      assert.equal(fixture.live.currentModel?.modelId, "candidate-model");
+      assert.equal(fixture.live.thinkingLevel, "minimal");
+    },
+  },
+  {
+    name: "no prior thinking level is available",
+    removePrior: (fixture: Fixture) => {
+      fixture.live.thinkingLevel = undefined;
+    },
+    expectedFailure: "No prior thinking level was available to restore.",
+    assertResidual: (fixture: Fixture) => {
+      assert.equal(fixture.live.currentModel, fixture.oldModel);
+      assert.equal(fixture.live.thinkingLevel, "high");
+    },
+  },
+]) {
+  test(`reports explicit residual live rollback when ${priorLiveCase.name}`, async (t) => {
+    const fixture = await temporaryFixture(t);
+    priorLiveCase.removePrior(fixture);
+    fixture.store.failStateWrite = new Error("state persistence failure");
+    const candidate = fixture.candidate();
+
+    let caught: unknown;
+    try {
+      await transaction(fixture).apply(candidate, { profileName: "candidate-profile" });
+    } catch (error) {
+      caught = error;
+    }
+
+    assert.ok(caught instanceof ProfileApplyError);
+    assert.match(caught.primaryFailure, /state persistence failure/i);
+    assert.ok(caught.liveRollbackFailures.includes(priorLiveCase.expectedFailure));
+    await assertExactActiveFile(fixture);
+    priorLiveCase.assertResidual(fixture);
+    assert.equal((await fixture.store.listRecovery()).length, 1);
+  });
+}
+
+test("reports a failed prior-thinking restoration separately while retaining the recovery", async (t) => {
+  const fixture = await temporaryFixture(t);
+  const candidate = fixture.candidate();
+  fixture.store.failStateWrite = new Error("state persistence failure");
+  fixture.live.failSetThinking = (level) =>
+    level === "minimal"
+      ? new Error(`prior thinking restoration failure: ${fixture.originalText}`)
+      : undefined;
+
+  let caught: unknown;
+  try {
+    await transaction(fixture).apply(candidate, { profileName: "candidate-profile" });
+  } catch (error) {
+    caught = error;
+  }
+
+  assert.ok(caught instanceof ProfileApplyError);
+  assert.match(caught.primaryFailure, /state persistence failure/i);
+  assert.ok(
+    caught.liveRollbackFailures.some((failure) =>
+      failure.includes("prior thinking restoration failure"),
+    ),
+  );
+  assert.equal(caught.message.includes(SECRET_SENTINEL), false);
+  await assertExactActiveFile(fixture);
+  const recovery = (await fixture.store.listRecovery())[0];
+  assert.ok(recovery);
+  assert.equal(caught.recoveryPath, recovery.path);
+});
+
+test("rejects a missing named recovery before creating recovery, replacing disk, mutating live state, or writing state", async (t) => {
+  const fixture = await temporaryFixture(t);
+  const candidate = fixture.candidate();
+
+  await assert.rejects(
+    () =>
+      transaction(fixture).apply(candidate, {
+        recoveryId: "missing-recovery-source",
+      }),
+    /recovery.*(missing|source|snapshot)|(?:missing|source|snapshot).*recovery/i,
+  );
+
+  await assertNoPersistentTransactionEffects(fixture);
+  assert.equal(fixture.live.currentModel, fixture.oldModel);
+  assert.equal(fixture.live.thinkingLevel, "minimal");
+});
+
+test("rejects a candidate that does not match its named recovery before any transaction writes", async (t) => {
+  const fixture = await temporaryFixture(t);
+  const namedRecoverySnapshot = fixture.candidate(
+    "named-recovery-model",
+    "low",
+    "named-recovery-source",
+  );
+  const namedRecovery = await fixture.store.writeRecovery(namedRecoverySnapshot);
+  fixture.events.length = 0;
+  const mismatchedCandidate = fixture.candidate(
+    "different-candidate-model",
+    "high",
+    "mismatched-recovery-candidate",
+  );
+
+  await assert.rejects(
+    () =>
+      transaction(fixture).apply(mismatchedCandidate, {
+        recoveryId: namedRecovery.id,
+      }),
+    /recovery.*(match|snapshot|source)|(match|snapshot|source).*recovery/i,
+  );
+
+  await assertExactActiveFile(fixture);
+  assert.deepEqual(
+    (await fixture.store.listRecovery()).map((entry) => entry.id),
+    [namedRecovery.id],
+  );
+  assert.equal(await fixture.store.readState(), undefined);
+  assert.equal(fixture.live.currentModel, fixture.oldModel);
+  assert.equal(fixture.live.thinkingLevel, "minimal");
+  assert.equal(fixture.events.includes("recovery-write"), false);
+  assert.equal(fixture.events.includes("active-replace"), false);
+  assert.equal(fixture.events.includes("state-write"), false);
 });

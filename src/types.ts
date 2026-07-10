@@ -42,3 +42,12 @@ export interface AppliedState {
   appliedSha256: string;
   appliedAt: string;
 }
+
+export interface ApplyResult {
+  runtime: RuntimeKind;
+  activePath: string;
+  liveTarget: LiveTarget;
+  recoveryId: string;
+  appliedSha256: string;
+  restartRequired: true;
+}
