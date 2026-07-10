@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
-import { chmod, lstat, mkdir, readFile, readdir, rm } from "node:fs/promises";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { constants } from "node:fs";
+import { lstat, mkdir, open, readdir, realpath, rm } from "node:fs/promises";
+import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 
 import { atomicWriteFile } from "./atomic-write.js";
 import type {
@@ -32,6 +33,8 @@ const reservedProfileNames = new Set([
 
 type AtomicWriter = typeof atomicWriteFile;
 type JsonRecord = Record<string, unknown>;
+
+class StoredProfileIntegrityError extends Error {}
 
 export function validateProfileName(name: string): string {
   if (!profileNamePattern.test(name)) {
@@ -118,6 +121,7 @@ function combineErrors(primary: unknown, cleanup: unknown): AggregateError {
 
 export class ProfileStore {
   private readonly resolvedRoot: string;
+  private trustedRootRealPath: string | undefined;
 
   constructor(
     readonly root: string,
@@ -129,7 +133,8 @@ export class ProfileStore {
   }
 
   async initialize(): Promise<void> {
-    await this.ensurePrivateDirectory(this.insideRoot());
+    await this.ensurePrivateDirectory(this.insideRoot(), true);
+    this.trustedRootRealPath = await this.assertManagedDirectory(this.insideRoot());
     await this.ensurePrivateDirectory(this.insideRoot("profiles"));
     await this.ensurePrivateDirectory(this.insideRoot("recovery"));
   }
@@ -137,8 +142,9 @@ export class ProfileStore {
   async save(name: string, snapshot: ConfigSnapshot): Promise<StoredProfile> {
     const storageName = validateProfileName(name);
     this.assertSnapshot(snapshot);
+    const profilesDirectory = this.insideRoot("profiles");
+    await this.assertManagedDirectory(profilesDirectory);
     const profileDirectory = this.insideRoot("profiles", storageName);
-
     try {
       await mkdir(profileDirectory, { mode: privateDirectoryMode });
     } catch (error) {
@@ -149,7 +155,7 @@ export class ProfileStore {
     }
 
     try {
-      await this.makePrivate(profileDirectory, privateDirectoryMode);
+      await this.makeDirectoryPrivate(profileDirectory);
       const timestamp = this.now().toISOString();
       const metadata = this.createMetadata(name, storageName, snapshot, timestamp, timestamp);
       const configPath = this.insideRoot("profiles", storageName, snapshot.fileName);
@@ -158,7 +164,7 @@ export class ProfileStore {
       return { metadata, text: snapshot.text, path: configPath };
     } catch (error) {
       try {
-        await rm(profileDirectory, { recursive: true, force: true });
+        await this.removeManagedDirectory(profileDirectory, true);
       } catch (cleanupError) {
         throw combineErrors(error, cleanupError);
       }
@@ -191,7 +197,7 @@ export class ProfileStore {
           if (configPath === existing.path) {
             await this.writePrivateFile(existing.path, existing.text);
           } else {
-            await rm(configPath, { force: true });
+            await this.removeManagedFile(configPath, true);
           }
         } catch (cleanupError) {
           throw combineErrors(error, cleanupError);
@@ -201,7 +207,7 @@ export class ProfileStore {
     }
 
     if (configPath !== existing.path) {
-      await rm(existing.path, { force: true });
+      await this.removeManagedFile(existing.path, true);
     }
     return { metadata, text: snapshot.text, path: configPath };
   }
@@ -212,7 +218,9 @@ export class ProfileStore {
   }
 
   async list(): Promise<ProfileMetadata[]> {
-    const profilesDirectory = this.insideRoot("profiles");
+    const profilesDirectory = await this.assertManagedDirectory(
+      this.insideRoot("profiles"),
+    );
     const entries = await readdir(profilesDirectory, { withFileTypes: true });
     const profiles: ProfileMetadata[] = [];
 
@@ -234,17 +242,21 @@ export class ProfileStore {
   async remove(name: string): Promise<void> {
     const storageName = validateProfileName(name);
     await this.read(storageName);
-    await rm(this.insideRoot("profiles", storageName), { recursive: true });
+    await this.removeManagedDirectory(
+      this.insideRoot("profiles", storageName),
+      false,
+    );
   }
 
   async writeRecovery(snapshot: ConfigSnapshot): Promise<RecoveryEntry> {
     this.assertSnapshot(snapshot);
     const id = this.createRecoveryId();
     const recoveryDirectory = this.insideRoot("recovery", id);
+    await this.assertManagedDirectory(this.insideRoot("recovery"));
     await mkdir(recoveryDirectory, { mode: privateDirectoryMode });
 
     try {
-      await this.makePrivate(recoveryDirectory, privateDirectoryMode);
+      await this.makeDirectoryPrivate(recoveryDirectory);
       const timestamp = this.now().toISOString();
       const metadata = this.createMetadata(id, id, snapshot, timestamp, timestamp);
       const configPath = this.insideRoot("recovery", id, snapshot.fileName);
@@ -253,7 +265,7 @@ export class ProfileStore {
       return { id, metadata, text: snapshot.text, path: configPath };
     } catch (error) {
       try {
-        await rm(recoveryDirectory, { recursive: true, force: true });
+        await this.removeManagedDirectory(recoveryDirectory, true);
       } catch (cleanupError) {
         throw combineErrors(error, cleanupError);
       }
@@ -262,7 +274,9 @@ export class ProfileStore {
   }
 
   async listRecovery(): Promise<RecoveryEntry[]> {
-    const recoveryDirectory = this.insideRoot("recovery");
+    const recoveryDirectory = await this.assertManagedDirectory(
+      this.insideRoot("recovery"),
+    );
     const entries = await readdir(recoveryDirectory, { withFileTypes: true });
     const recoveries: RecoveryEntry[] = [];
 
@@ -344,7 +358,14 @@ export class ProfileStore {
 
   async matchActiveHash(activeSha256: string): Promise<string | undefined> {
     for (const metadata of await this.list()) {
-      if (metadata.sha256 === activeSha256) return metadata.name;
+      if (metadata.sha256 !== activeSha256) continue;
+      try {
+        const stored = await this.read(metadata.storageName);
+        return stored.metadata.name;
+      } catch (error) {
+        if (error instanceof StoredProfileIntegrityError) continue;
+        throw error;
+      }
     }
     return undefined;
   }
@@ -364,15 +385,101 @@ export class ProfileStore {
     throw new Error("Resolved storage path escapes the profile root");
   }
 
-  private async ensurePrivateDirectory(path: string): Promise<void> {
-    await mkdir(path, { recursive: true, mode: privateDirectoryMode });
-    await this.makePrivate(path, privateDirectoryMode);
+  private async ensurePrivateDirectory(path: string, recursive = false): Promise<void> {
+    if (path !== this.resolvedRoot) {
+      await this.assertManagedDirectory(dirname(path));
+    }
+
+    try {
+      const information = await lstat(path);
+      if (information.isSymbolicLink()) {
+        throw new Error(`Refusing symbolic link for managed directory: ${path}`);
+      }
+      if (!information.isDirectory()) {
+        throw new Error(`Managed directory path is not a directory: ${path}`);
+      }
+    } catch (error) {
+      if (!errorHasCode(error, "ENOENT")) throw error;
+      await mkdir(path, { recursive, mode: privateDirectoryMode });
+    }
+
+    await this.makeDirectoryPrivate(path);
   }
 
-  private async makePrivate(path: string, mode: number): Promise<void> {
-    if (process.platform !== "win32") {
-      await chmod(path, mode);
+  private async makeDirectoryPrivate(path: string): Promise<void> {
+    const safePath = await this.assertManagedDirectory(path);
+    if (process.platform === "win32") return;
+
+    let handle: Awaited<ReturnType<typeof open>> | undefined;
+    try {
+      handle = await open(
+        safePath,
+        constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+      );
+      const information = await handle.stat();
+      if (!information.isDirectory()) {
+        throw new Error(`Managed directory path is not a directory: ${path}`);
+      }
+      await handle.chmod(privateDirectoryMode);
+    } catch (error) {
+      if (errorHasCode(error, "ELOOP")) {
+        throw new Error(`Refusing symbolic link for managed directory: ${path}`);
+      }
+      throw error;
+    } finally {
+      await handle?.close();
     }
+  }
+
+  private async assertManagedDirectory(path: string): Promise<string> {
+    const lexicalPath = this.insideRoot(path);
+    const rootRealPath = await this.assertTrustedRoot();
+    const relation = relative(this.resolvedRoot, lexicalPath);
+    let ancestor = this.resolvedRoot;
+
+    if (relation !== "") {
+      for (const component of relation.split(sep)) {
+        ancestor = resolve(ancestor, component);
+        const information = await lstat(ancestor);
+        if (information.isSymbolicLink()) {
+          throw new Error(`Refusing symbolic link for managed directory: ${ancestor}`);
+        }
+        if (!information.isDirectory()) {
+          throw new Error(`Managed directory path is not a directory: ${ancestor}`);
+        }
+      }
+    }
+
+    const actualPath = await realpath(lexicalPath);
+    const actualRelation = relative(rootRealPath, actualPath);
+    if (
+      actualRelation !== "" &&
+      (actualRelation === ".." ||
+        actualRelation.startsWith(`..${sep}`) ||
+        isAbsolute(actualRelation))
+    ) {
+      throw new Error(`Managed directory escapes the profile root: ${path}`);
+    }
+    return actualPath;
+  }
+
+  private async assertTrustedRoot(): Promise<string> {
+    const information = await lstat(this.resolvedRoot);
+    if (information.isSymbolicLink()) {
+      throw new Error(`Refusing symbolic link for profile store root: ${this.resolvedRoot}`);
+    }
+    if (!information.isDirectory()) {
+      throw new Error(`Profile store root is not a directory: ${this.resolvedRoot}`);
+    }
+
+    const actualPath = await realpath(this.resolvedRoot);
+    if (
+      this.trustedRootRealPath !== undefined &&
+      actualPath !== this.trustedRootRealPath
+    ) {
+      throw new Error(`Profile store root changed after initialization: ${this.resolvedRoot}`);
+    }
+    return actualPath;
   }
 
   private assertSnapshot(snapshot: ConfigSnapshot): void {
@@ -412,6 +519,7 @@ export class ProfileStore {
   }
 
   private async writePrivateFile(path: string, content: string | Uint8Array): Promise<void> {
+    await this.assertManagedDirectory(dirname(path));
     await this.writeAtomic(path, content, {
       mode: privateFileMode,
       fsync: true,
@@ -442,7 +550,9 @@ export class ProfileStore {
     const configPath = this.insideRoot(directory, metadata.fileName);
     const text = await this.readPrivateText(configPath, "profile config");
     if (sha256(text) !== metadata.sha256) {
-      throw new Error(`Stored profile hash does not match metadata: ${storageName}`);
+      throw new StoredProfileIntegrityError(
+        `Stored profile hash does not match metadata: ${storageName}`,
+      );
     }
     return { metadata, text, path: configPath };
   }
@@ -473,6 +583,15 @@ export class ProfileStore {
       throw new Error(`Invalid profile metadata: ${metadataPath}`);
     }
 
+    try {
+      validateProfileName(parsed.name);
+    } catch {
+      throw new Error(`Invalid profile metadata identity: ${metadataPath}`);
+    }
+    if (parsed.name !== expectedStorageName) {
+      throw new Error(`Profile metadata identity does not match storage: ${metadataPath}`);
+    }
+
     const capturedLiveTarget = parseLiveTarget(parsed.capturedLiveTarget);
     return {
       schemaVersion: 1,
@@ -488,18 +607,69 @@ export class ProfileStore {
   }
 
   private async readPrivateText(path: string, label: string): Promise<string> {
-    const information = await lstat(path);
+    const safeParent = await this.assertManagedDirectory(dirname(path));
+    const safePath = resolve(safeParent, basename(path));
+    const information = await lstat(safePath);
     if (!information.isFile() || information.isSymbolicLink()) {
-      throw new Error(`Invalid ${label}: expected a regular file at ${path}`);
+      throw new Error(`Invalid ${label}: expected a regular file (non-symbolic) at ${path}`);
     }
-    return readFile(path, "utf8");
+
+    let handle: Awaited<ReturnType<typeof open>> | undefined;
+    try {
+      const noFollow = process.platform === "win32" ? 0 : constants.O_NOFOLLOW;
+      handle = await open(safePath, constants.O_RDONLY | noFollow);
+      const openedInformation = await handle.stat();
+      if (!openedInformation.isFile()) {
+        throw new Error(`Invalid ${label}: expected a regular file at ${path}`);
+      }
+      return await handle.readFile({ encoding: "utf8" });
+    } catch (error) {
+      if (errorHasCode(error, "ELOOP")) {
+        throw new Error(`Invalid ${label}: refusing symbolic link at ${path}`);
+      }
+      throw error;
+    } finally {
+      await handle?.close();
+    }
   }
 
   private async assertPrivateDirectory(path: string): Promise<void> {
-    const information = await lstat(path);
-    if (!information.isDirectory() || information.isSymbolicLink()) {
-      throw new Error(`Invalid profile directory: ${path}`);
+    await this.assertManagedDirectory(path);
+  }
+
+  private async removeManagedDirectory(path: string, force: boolean): Promise<void> {
+    let safePath: string;
+    try {
+      safePath = await this.assertManagedDirectory(path);
+    } catch (error) {
+      if (force && errorHasCode(error, "ENOENT")) return;
+      throw error;
     }
+
+    await this.assertManagedDirectory(dirname(path));
+    const information = await lstat(safePath);
+    if (!information.isDirectory() || information.isSymbolicLink()) {
+      throw new Error(`Refusing to remove invalid managed directory: ${path}`);
+    }
+    await rm(safePath, { recursive: true, force });
+  }
+
+  private async removeManagedFile(path: string, force: boolean): Promise<void> {
+    const safeParent = await this.assertManagedDirectory(dirname(path));
+    const safePath = resolve(safeParent, basename(path));
+    let information: Awaited<ReturnType<typeof lstat>>;
+    try {
+      information = await lstat(safePath);
+    } catch (error) {
+      if (force && errorHasCode(error, "ENOENT")) return;
+      throw error;
+    }
+    if (!information.isFile() || information.isSymbolicLink()) {
+      throw new Error(`Refusing to remove invalid managed file: ${path}`);
+    }
+
+    await this.assertManagedDirectory(dirname(path));
+    await rm(safePath, { force });
   }
 
   private createRecoveryId(): string {

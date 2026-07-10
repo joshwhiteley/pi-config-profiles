@@ -85,3 +85,30 @@ test("preserves an existing target and removes the temporary file when rename fa
   );
   await assertPosixMode(targetPath, privateFileMode);
 });
+
+
+test(
+  "preserves an unowned collision sentinel when exclusive temporary creation fails",
+  async (t) => {
+    const directory = await temporaryDirectory(t);
+    const targetPath = join(directory, "settings.json");
+    const collisionPath = join(directory, ".settings.json.forced-collision.tmp");
+    await writeFile(targetPath, "known-good", { mode: privateFileMode });
+    await writeFile(collisionPath, "outside-temp-sentinel", { mode: privateFileMode });
+
+    await assert.rejects(
+      () =>
+        atomicWriteFile(targetPath, "replacement", {
+          temporaryPath: () => collisionPath,
+        }),
+      { code: "EEXIST" },
+    );
+
+    assert.equal(await readFile(targetPath, "utf8"), "known-good");
+    assert.equal(
+      await readFile(collisionPath, "utf8"),
+      "outside-temp-sentinel",
+      "cleanup must not unlink a temporary path that exclusive creation never owned",
+    );
+  },
+);
