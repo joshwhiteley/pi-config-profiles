@@ -37,7 +37,14 @@ function locationFromOffset(text: string, offset: number): string {
   let line = 1;
   let column = 1;
   for (let index = 0; index < position; index += 1) {
-    if (text.charCodeAt(index) === 10) {
+    const code = text.charCodeAt(index);
+    if (code === 0x0d) {
+      line += 1;
+      column = 1;
+      if (index + 1 < position && text.charCodeAt(index + 1) === 0x0a) {
+        index += 1;
+      }
+    } else if (code === 0x0a) {
       line += 1;
       column = 1;
     } else {

@@ -97,6 +97,30 @@ test("reports the exact location of an unambiguous multiline Pi JSON syntax toke
     return true;
   });
 });
+for (const newlineCase of [
+  { name: "standalone CR", lineEnding: "\r" },
+  { name: "CRLF", lineEnding: "\r\n" },
+]) {
+  test(`reports the exact location of malformed Pi JSON with ${newlineCase.name} line endings`, () => {
+    const malformedJson = [
+      "{",
+      `  "secret": "${SECRET_SENTINEL}",`,
+      '  "defaultModel":,',
+      "}",
+    ].join(newlineCase.lineEnding);
+
+    assert.throws(() => PI_ADAPTER.parse(malformedJson), (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.equal(error.message, "Invalid JSON configuration at line 3, column 18.");
+      assert.equal(
+        error.message.includes(SECRET_SENTINEL),
+        false,
+        "JSON syntax errors must not echo source text or secrets",
+      );
+      return true;
+    });
+  });
+}
 
 test("treats unknown YAML tags as inert scalar data", () => {
   assert.deepEqual(OMP_ADAPTER.parse(`tagged: !secret ${SECRET_SENTINEL}\n`), {
