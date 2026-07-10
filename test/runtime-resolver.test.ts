@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -89,6 +89,59 @@ for (const runtimeCase of [
         configPath: join(agentDir, runtimeCase.fileName),
         fileName: runtimeCase.fileName,
       },
+    );
+  });
+}
+
+for (const fileName of ["settings.json", "config.yml", "config.yaml"] as const) {
+  test(`rejects a ${fileName} symlink to a regular file outside the supplied agent directory`, async (t) => {
+    const workspace = await temporaryDirectory(t);
+    const agentDir = join(workspace, "agent-dir");
+    const outsideConfigPath = join(workspace, "outside-config");
+    await mkdir(agentDir, { recursive: true });
+    await writeFile(outsideConfigPath, SECRET_SENTINEL);
+    await symlink(outsideConfigPath, join(agentDir, fileName));
+
+    let resolutionError: unknown;
+    try {
+      await resolveRuntime(agentDir);
+    } catch (error) {
+      resolutionError = error;
+    }
+
+    assert.equal(
+      await readFile(outsideConfigPath, "utf8"),
+      SECRET_SENTINEL,
+      "runtime inspection must not mutate the external symlink target",
+    );
+    assert.notEqual(
+      resolutionError,
+      undefined,
+      "a symlink candidate must be rejected rather than resolved as a supported config file",
+    );
+    assertSafeResolutionError(resolutionError, [
+      join(agentDir, "settings.json"),
+      join(agentDir, "config.yml"),
+      join(agentDir, "config.yaml"),
+    ], /no supported config|configuration/i);
+  });
+}
+
+for (const fileName of ["settings.json", "config.yml", "config.yaml"] as const) {
+  test(`rejects a ${fileName} directory because supported candidates must be regular files`, async (t) => {
+    const agentDir = await temporaryDirectory(t);
+    const candidateDirectory = join(agentDir, fileName);
+    await mkdir(candidateDirectory);
+    await writeFile(join(candidateDirectory, "secret.txt"), SECRET_SENTINEL);
+
+    await assert.rejects(
+      () => resolveRuntime(agentDir),
+      (error: unknown) =>
+        assertSafeResolutionError(error, [
+          join(agentDir, "settings.json"),
+          join(agentDir, "config.yml"),
+          join(agentDir, "config.yaml"),
+        ], /no supported config|configuration/i),
     );
   });
 }

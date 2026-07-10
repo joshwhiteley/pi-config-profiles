@@ -47,30 +47,245 @@ function locationFromOffset(text: string, offset: number): string {
   return `line ${line}, column ${column}`;
 }
 
-function locationFromJsonError(error: unknown, text: string): string | undefined {
-  if (!(error instanceof SyntaxError)) {
-    return undefined;
+function jsonSyntaxErrorOffset(text: string): number | undefined {
+  let index = 0;
+
+  function skipWhitespace(): void {
+    while (index < text.length) {
+      const code = text.charCodeAt(index);
+      if (code !== 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) {
+        break;
+      }
+      index += 1;
+    }
   }
 
-  const lineAndColumn = /line (\d+) column (\d+)/i.exec(error.message);
-  if (lineAndColumn?.[1] !== undefined && lineAndColumn[2] !== undefined) {
-    return `line ${lineAndColumn[1]}, column ${lineAndColumn[2]}`;
+  function parseString(): boolean {
+    if (text.charCodeAt(index) !== 0x22) {
+      return false;
+    }
+    index += 1;
+
+    while (index < text.length) {
+      const code = text.charCodeAt(index);
+      if (code === 0x22) {
+        index += 1;
+        return true;
+      }
+      if (code <= 0x1f) {
+        return false;
+      }
+      if (code !== 0x5c) {
+        index += 1;
+        continue;
+      }
+
+      index += 1;
+      const escape = text.charCodeAt(index);
+      if (
+        escape === 0x22 ||
+        escape === 0x2f ||
+        escape === 0x5c ||
+        escape === 0x62 ||
+        escape === 0x66 ||
+        escape === 0x6e ||
+        escape === 0x72 ||
+        escape === 0x74
+      ) {
+        index += 1;
+        continue;
+      }
+      if (escape !== 0x75) {
+        return false;
+      }
+
+      index += 1;
+      for (let digit = 0; digit < 4; digit += 1) {
+        const hex = text.charCodeAt(index);
+        const isHex =
+          (hex >= 0x30 && hex <= 0x39) ||
+          (hex >= 0x41 && hex <= 0x46) ||
+          (hex >= 0x61 && hex <= 0x66);
+        if (!isHex) {
+          return false;
+        }
+        index += 1;
+      }
+    }
+    return false;
   }
 
-  const positionMatch = /position (\d+)/i.exec(error.message);
-  if (positionMatch?.[1] === undefined) {
-    return undefined;
+  function parseLiteral(literal: string): boolean {
+    for (let offset = 0; offset < literal.length; offset += 1) {
+      if (text.charCodeAt(index) !== literal.charCodeAt(offset)) {
+        return false;
+      }
+      index += 1;
+    }
+    return true;
   }
 
-  return locationFromOffset(text, Number(positionMatch[1]));
+  function parseNumber(): boolean {
+    if (text.charCodeAt(index) === 0x2d) {
+      index += 1;
+    }
+
+    let code = text.charCodeAt(index);
+    if (code === 0x30) {
+      index += 1;
+      code = text.charCodeAt(index);
+      if (code >= 0x30 && code <= 0x39) {
+        return false;
+      }
+    } else if (code >= 0x31 && code <= 0x39) {
+      do {
+        index += 1;
+        code = text.charCodeAt(index);
+      } while (code >= 0x30 && code <= 0x39);
+    } else {
+      return false;
+    }
+
+    if (text.charCodeAt(index) === 0x2e) {
+      index += 1;
+      code = text.charCodeAt(index);
+      if (code < 0x30 || code > 0x39) {
+        return false;
+      }
+      do {
+        index += 1;
+        code = text.charCodeAt(index);
+      } while (code >= 0x30 && code <= 0x39);
+    }
+
+    code = text.charCodeAt(index);
+    if (code === 0x65 || code === 0x45) {
+      index += 1;
+      code = text.charCodeAt(index);
+      if (code === 0x2b || code === 0x2d) {
+        index += 1;
+        code = text.charCodeAt(index);
+      }
+      if (code < 0x30 || code > 0x39) {
+        return false;
+      }
+      do {
+        index += 1;
+        code = text.charCodeAt(index);
+      } while (code >= 0x30 && code <= 0x39);
+    }
+    return true;
+  }
+
+  function parseArray(): boolean {
+    index += 1;
+    skipWhitespace();
+    if (text.charCodeAt(index) === 0x5d) {
+      index += 1;
+      return true;
+    }
+
+    while (index < text.length) {
+      if (!parseValue()) {
+        return false;
+      }
+      skipWhitespace();
+      const code = text.charCodeAt(index);
+      if (code === 0x5d) {
+        index += 1;
+        return true;
+      }
+      if (code !== 0x2c) {
+        return false;
+      }
+      index += 1;
+      skipWhitespace();
+    }
+    return false;
+  }
+
+  function parseObject(): boolean {
+    index += 1;
+    skipWhitespace();
+    if (text.charCodeAt(index) === 0x7d) {
+      index += 1;
+      return true;
+    }
+
+    while (index < text.length) {
+      if (!parseString()) {
+        return false;
+      }
+      skipWhitespace();
+      if (text.charCodeAt(index) !== 0x3a) {
+        return false;
+      }
+      index += 1;
+      skipWhitespace();
+      if (!parseValue()) {
+        return false;
+      }
+      skipWhitespace();
+      const code = text.charCodeAt(index);
+      if (code === 0x7d) {
+        index += 1;
+        return true;
+      }
+      if (code !== 0x2c) {
+        return false;
+      }
+      index += 1;
+      skipWhitespace();
+    }
+    return false;
+  }
+
+  function parseValue(): boolean {
+    const code = text.charCodeAt(index);
+    if (code === 0x22) {
+      return parseString();
+    }
+    if (code === 0x7b) {
+      return parseObject();
+    }
+    if (code === 0x5b) {
+      return parseArray();
+    }
+    if (code === 0x74) {
+      return parseLiteral("true");
+    }
+    if (code === 0x66) {
+      return parseLiteral("false");
+    }
+    if (code === 0x6e) {
+      return parseLiteral("null");
+    }
+    if (code === 0x2d || (code >= 0x30 && code <= 0x39)) {
+      return parseNumber();
+    }
+    return false;
+  }
+
+  skipWhitespace();
+  if (!parseValue()) {
+    return index;
+  }
+  skipWhitespace();
+  return index === text.length ? undefined : index;
 }
 
 function parseJsonObject(text: string): ParsedConfig {
   let value: unknown;
   try {
     value = JSON.parse(text) as unknown;
-  } catch (error) {
-    const location = locationFromJsonError(error, text);
+  } catch {
+    let offset: number | undefined;
+    try {
+      offset = jsonSyntaxErrorOffset(text);
+    } catch {
+      throw new Error("Invalid JSON configuration.");
+    }
+    const location = offset === undefined ? undefined : locationFromOffset(text, offset);
     throw new Error(`Invalid JSON configuration${location === undefined ? "" : ` at ${location}`}.`);
   }
 

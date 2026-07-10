@@ -77,6 +77,58 @@ for (const malformedCase of [
   });
 }
 
+test("reports the exact location of an unambiguous multiline Pi JSON syntax token without leaking source", () => {
+  const malformedJson = [
+    "{",
+    '  "defaultProvider": "openrouter",',
+    `  "secret": "${SECRET_SENTINEL}",`,
+    '  "defaultModel":,',
+    "}",
+  ].join("\n");
+
+  assert.throws(() => PI_ADAPTER.parse(malformedJson), (error: unknown) => {
+    assert.ok(error instanceof Error);
+    assert.equal(error.message, "Invalid JSON configuration at line 4, column 18.");
+    assert.equal(
+      error.message.includes(SECRET_SENTINEL),
+      false,
+      "JSON syntax errors must not echo source text or secrets",
+    );
+    return true;
+  });
+});
+
+test("treats unknown YAML tags as inert scalar data", () => {
+  assert.deepEqual(OMP_ADAPTER.parse(`tagged: !secret ${SECRET_SENTINEL}\n`), {
+    tagged: SECRET_SENTINEL,
+  });
+});
+
+test("rejects excessive YAML aliases without exposing their payload", () => {
+  const excessiveAliases = [
+    `payload: &payload { secret: ${SECRET_SENTINEL} }`,
+    "references:",
+    ...Array.from({ length: 101 }, () => "  - *payload"),
+    "",
+  ].join("\n");
+
+  assert.throws(() => OMP_ADAPTER.parse(excessiveAliases), (error: unknown) => {
+    assert.ok(error instanceof Error);
+    assert.match(error.message, /^Invalid YAML configuration(?: at line \d+, column \d+)?\.$/);
+    assert.equal(
+      error.message.includes(SECRET_SENTINEL),
+      false,
+      "YAML alias errors must not echo source text or secrets",
+    );
+    assert.equal(
+      error.message.includes("payload: &payload"),
+      false,
+      "YAML alias errors must not echo source lines",
+    );
+    return true;
+  });
+});
+
 for (const rootCase of [
   { name: "a JSON array root", adapter: PI_ADAPTER as Parser, text: "[]", format: "JSON" as const },
   { name: "a JSON scalar root", adapter: PI_ADAPTER as Parser, text: '"model"', format: "JSON" as const },
@@ -141,6 +193,18 @@ for (const suffixCase of [
     assert.deepEqual(target, suffixCase.expected);
   });
 }
+
+test("splits an OMP target at its first slash while preserving later model-ID slashes", () => {
+  const target = OMP_ADAPTER.deriveLiveTarget(
+    OMP_ADAPTER.parse("modelRoles:\n  default: openrouter/anthropic/claude:high\n"),
+  );
+
+  assert.deepEqual(target, {
+    provider: "openrouter",
+    modelId: "anthropic/claude",
+    thinkingLevel: "high",
+  });
+});
 
 test("keeps punctuation and an unknown OMP suffix in the model ID while using the configured fallback thinking level", () => {
   const target = OMP_ADAPTER.deriveLiveTarget(

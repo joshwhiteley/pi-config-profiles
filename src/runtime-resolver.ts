@@ -1,4 +1,4 @@
-import { stat } from "node:fs/promises";
+import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 
 import { OMP_ADAPTER, PI_ADAPTER } from "./adapters.js";
@@ -25,10 +25,9 @@ const candidates: readonly RuntimeCandidate[] = [
   { kind: "omp", fileName: "config.yaml", adapter: OMP_ADAPTER },
 ];
 
-
-async function isFile(path: string): Promise<boolean> {
+async function isRegularFileEntry(path: string): Promise<boolean> {
   try {
-    return (await stat(path)).isFile();
+    return (await lstat(path)).isFile();
   } catch (error) {
     if (
       typeof error === "object" &&
@@ -50,7 +49,9 @@ export async function resolveRuntime(agentDir: string): Promise<ResolvedRuntime>
 
   let matches: typeof inspected;
   try {
-    const presence = await Promise.all(inspected.map(({ configPath }) => isFile(configPath)));
+    const presence = await Promise.all(
+      inspected.map(({ configPath }) => isRegularFileEntry(configPath)),
+    );
     matches = inspected.filter((_, index) => presence[index]);
   } catch {
     throw new Error(
