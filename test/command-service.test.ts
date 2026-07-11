@@ -10,17 +10,23 @@ import {
   ModelConfigService,
   parseModelConfigArgs,
   type CommandUi,
+  type ModelConfigCommandContext,
 } from "../src/command-service.js";
 import { ProfileStore } from "../src/profile-store.js";
 import type { ResolvedRuntime } from "../src/runtime-resolver.js";
-import type { ApplyResult, ConfigSnapshot, LiveTarget } from "../src/types.js";
+import type {
+  ApplyResult,
+  ConfigSnapshot,
+  LiveTarget,
+  StoredProfile,
+} from "../src/types.js";
 
 const SECRET_SENTINEL = "SECRET_SENTINEL_command_output_must_never_include_config";
 const fixedTime = new Date("2026-07-10T16:00:00.000Z");
 
 interface ApplySource {
-  readonly profileName?: string;
-  readonly recoveryId?: string;
+  profileName?: string;
+  recoveryId?: string;
 }
 
 interface ApplyCall {
@@ -30,11 +36,14 @@ interface ApplyCall {
 
 class RecordingTransaction {
   readonly calls: ApplyCall[] = [];
+  applyFailure: Error | undefined;
 
   constructor(private readonly activePath: string) {}
 
   async apply(candidate: ConfigSnapshot, source: ApplySource): Promise<ApplyResult> {
     this.calls.push({ candidate, source });
+    const failure = this.applyFailure;
+    if (failure !== undefined) throw failure;
     const liveTarget = candidate.liveTarget;
     if (liveTarget === undefined) throw new Error("test snapshot must include a live target");
 
@@ -54,6 +63,8 @@ class ScriptedUi implements CommandUi {
   selected: string | undefined;
   confirmed = true;
   editedText: string | undefined;
+  selectFailure: Error | undefined;
+  editorFailure: Error | undefined;
   readonly selections: Array<{
     title: string;
     options: Array<string | { label: string; description?: string }>;
@@ -67,6 +78,8 @@ class ScriptedUi implements CommandUi {
     options: Array<string | { label: string; description?: string }>,
   ): Promise<string | undefined> {
     this.selections.push({ title, options });
+    const failure = this.selectFailure;
+    if (failure !== undefined) throw failure;
     return this.selected;
   }
 
@@ -77,6 +90,8 @@ class ScriptedUi implements CommandUi {
 
   async editor(title: string, prefill: string): Promise<string | undefined> {
     this.editors.push({ title, prefill });
+    const failure = this.editorFailure;
+    if (failure !== undefined) throw failure;
     return this.editedText;
   }
 
@@ -84,13 +99,23 @@ class ScriptedUi implements CommandUi {
     this.notifications.push({ message, type });
   }
 }
+class FaultInjectableProfileStore extends ProfileStore {
+  readFailure: Error | undefined;
+
+  override async read(name: string): Promise<StoredProfile> {
+    const failure = this.readFailure;
+    if (failure !== undefined) throw failure;
+    return super.read(name);
+  }
+}
+
 
 interface Fixture {
   readonly activePath: string;
   readonly activeText: string;
   readonly resolved: ResolvedRuntime;
   readonly service: ModelConfigService;
-  readonly store: ProfileStore;
+  readonly store: FaultInjectableProfileStore;
   readonly transaction: RecordingTransaction;
 }
 
@@ -127,13 +152,17 @@ async function temporaryFixture(t: test.TestContext): Promise<Fixture> {
     fileName: "settings.json",
     adapter: PI_ADAPTER,
   };
-  const store = new ProfileStore(join(workspace, "profile-store"), "pi", () => new Date(fixedTime));
+  const store = new FaultInjectableProfileStore(
+    join(workspace, "profile-store"),
+    "pi",
+    () => new Date(fixedTime),
+  );
   await store.initialize();
   const transaction = new RecordingTransaction(activePath);
   const service = new ModelConfigService({
     resolved,
     store,
-    transaction: transaction as never,
+    transaction,
   });
 
   return { activePath, activeText, resolved, service, store, transaction };
@@ -143,13 +172,16 @@ function snapshot(resolved: ResolvedRuntime, text: string): ConfigSnapshot {
   return createSnapshot(resolved, text);
 }
 
-function executionContext(ui: ScriptedUi, output: string[]): never {
+function executionContext(
+  ui: ScriptedUi,
+  output: string[],
+): ModelConfigCommandContext {
   return {
     ui,
     output: (message: string) => output.push(message),
     model: { provider: "anthropic", id: "runtime-live" },
     liveModel: { provider: "anthropic", modelId: "runtime-live" },
-  } as never;
+  };
 }
 
 function visibleMessages(ui: ScriptedUi, output: readonly string[]): string {
@@ -308,7 +340,7 @@ test("rejects cancelled or invalid editor input without persisting or applying i
   invalidUi.editedText = `{ "defaultModel": "claude-4", "credential": "${SECRET_SENTINEL}", }`;
   const output: string[] = [];
   await fixture.service.execute(parseModelConfigArgs("edit"), executionContext(invalidUi, output));
-  assert.deepEqual(fixture.transaction.calls, []);
+  assert.equal(fixture.transaction.calls.length, 0);
   assert.match(visibleMessages(invalidUi, output), /invalid|parse|configuration/i);
   assertNoConfigWasExposed(invalidUi, output, invalidUi.editedText);
 });
@@ -438,4 +470,84 @@ test("formats direct transaction results from their declared live target rather 
   assert.match(message, /Restart Pi\/OMP before relying on other changed settings\./);
   assert.equal(message.includes("full-config-with-non-live-settings"), false);
   assertNoConfigWasExposed(ui, output, profileText);
+});
+
+test("redacts hostile dependency failures at store, transaction, editor, and picker boundaries without mutations", async (t) => {
+  const dependencyConfig = configText(
+    "hostile-dependency-model",
+    "hostile dependency raw configuration",
+  );
+  const rawDependencyFailure = `Hostile dependency failure: ${dependencyConfig}`;
+  const failure = new Error(rawDependencyFailure);
+
+  for (const failureCase of [
+    {
+      name: "store read during direct apply",
+      input: "claude",
+      boundary: "store",
+      expectedOutput: "Unable to apply the selected profile.",
+      expectedTransactionCalls: 0,
+    },
+    {
+      name: "transaction apply",
+      input: "claude",
+      boundary: "transaction",
+      expectedOutput: "Unable to apply the selected profile.",
+      expectedTransactionCalls: 1,
+    },
+    {
+      name: "editor launch",
+      input: "edit claude",
+      boundary: "editor",
+      expectedOutput: "Unable to edit the configuration.",
+      expectedTransactionCalls: 0,
+    },
+    {
+      name: "picker selection",
+      input: "",
+      boundary: "picker",
+      expectedOutput: "Unable to apply the selected profile.",
+      expectedTransactionCalls: 0,
+    },
+  ] as const) {
+    await t.test(failureCase.name, async (t) => {
+      const fixture = await temporaryFixture(t);
+      const savedText = configText("claude-3", "saved-before-hostile-dependency");
+      await fixture.store.save("claude", snapshot(fixture.resolved, savedText));
+      const ui = new ScriptedUi();
+      const output: string[] = [];
+
+      switch (failureCase.boundary) {
+        case "store":
+          fixture.store.readFailure = failure;
+          break;
+        case "transaction":
+          fixture.transaction.applyFailure = failure;
+          break;
+        case "editor":
+          ui.editorFailure = failure;
+          break;
+        case "picker":
+          ui.selectFailure = failure;
+          break;
+      }
+
+      await fixture.service.execute(
+        parseModelConfigArgs(failureCase.input),
+        executionContext(ui, output),
+      );
+
+      assert.equal(visibleMessages(ui, output), failureCase.expectedOutput);
+      assertNoConfigWasExposed(ui, output, dependencyConfig);
+      assert.equal(
+        visibleMessages(ui, output).includes(rawDependencyFailure),
+        false,
+        "output must not expose a raw dependency error",
+      );
+      assert.equal(await readFile(fixture.activePath, "utf8"), fixture.activeText);
+      fixture.store.readFailure = undefined;
+      assert.equal((await fixture.store.read("claude")).text, savedText);
+      assert.equal(fixture.transaction.calls.length, failureCase.expectedTransactionCalls);
+    });
+  }
 });
