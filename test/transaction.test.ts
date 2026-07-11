@@ -1214,6 +1214,50 @@ test("redacts successful authentication credentials and candidate model secrets 
   assert.ok(recovery);
   assert.equal(caught.recoveryPath, recovery.path);
 });
+test("redacts an entire API key when a candidate model value prefixes it in a post-auth live error", async (t) => {
+  const fixture = await temporaryFixture(t);
+  const candidateModelValue = "overlap-prefix";
+  const apiKey = `${candidateModelValue}-UNIQUE_API_SECRET`;
+  const candidate = fixture.candidate(candidateModelValue);
+  fixture.live.addModel("acme", candidateModelValue, apiKey);
+  fixture.live.failSetModel = (model) =>
+    model.modelId === candidateModelValue
+      ? new Error(`candidate model activation failed for ${apiKey}`)
+      : undefined;
+
+  let caught: unknown;
+  try {
+    await transaction(fixture).apply(candidate, { profileName: "candidate-profile" });
+  } catch (error) {
+    caught = error;
+  }
+
+  assert.ok(caught instanceof ProfileApplyError);
+  assert.match(caught.primaryFailure, /candidate model activation failed/i);
+  for (const secretFragment of [apiKey, "UNIQUE_API_SECRET"]) {
+    assert.equal(
+      caught.primaryFailure.includes(secretFragment),
+      false,
+      "the primary failure must remove the complete overlapping API key",
+    );
+    assert.equal(
+      caught.message.includes(secretFragment),
+      false,
+      "the public failure message must remove the complete overlapping API key",
+    );
+  }
+  await assertExactActiveFile(fixture);
+  assert.equal(fixture.live.currentModel, fixture.oldModel);
+  assert.equal(fixture.live.thinkingLevel, "minimal");
+  assert.equal(await fixture.store.readState(), undefined);
+  const [recovery] = await fixture.store.listRecovery();
+  assert.ok(recovery);
+  assert.equal(caught.recoveryPath, recovery.path);
+  const rollbackDisk = fixture.events.indexOf("rollback-disk");
+  assert.ok(rollbackDisk > fixture.events.indexOf(`live-set-model:${candidateModelValue}`));
+  assert.ok(fixture.events.indexOf("live-set-model:old-model") > rollbackDisk);
+  assert.equal(fixture.events.includes("live-set-thinking:high"), false);
+});
 
 test("redacts successful authentication credentials and prior model secrets from failed live rollback", async (t) => {
   const fixture = await temporaryFixture(

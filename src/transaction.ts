@@ -494,7 +494,7 @@ function collectStringValues(
 
 function describeError(error: unknown, redactions: ReadonlySet<string>): string {
   let message = error instanceof Error ? error.message : "Unknown failure";
-  for (const redaction of redactions) {
+  for (const redaction of [...redactions].sort((left, right) => right.length - left.length)) {
     message = message.replaceAll(redaction, "[redacted]");
   }
   return message.replaceAll("\r", " ").replaceAll("\n", " ");
