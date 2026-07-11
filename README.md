@@ -1,130 +1,116 @@
 # pi-config-profiles
 
-`pi-config-profiles` saves and switches full Pi and OMP configuration snapshots through `/model-config`.
+Save complete [Pi](https://github.com/badlogic/pi-mono) and [OMP](https://github.com/can1357/oh-my-pi) configurations as named profiles, then switch between them with `/model-config`.
+
+Profiles capture the full configuration, including the default model, provider settings, and any other values in the active config file.
 
 ## Install
 
-Install the package for Pi:
-
 ```sh
+# Pi
 pi install npm:pi-config-profiles
-```
 
-Install it for OMP:
-
-```sh
+# OMP
 omp install pi-config-profiles
 ```
 
-Both installers discover the package extension from its manifest. The package has no installation lifecycle scripts.
+The package registers `/model-config` automatically. It does not run installation scripts.
 
-## Commands
+## Examples
 
-Profile and recovery names are single, unquoted arguments. Profile names may contain letters, numbers, `.`, `_`, and `-`, must start with a letter or number, and may be at most 64 characters. Reserved command names cannot be profile names. Quoted names and extra arguments are rejected.
-
-| Command | Description |
-| --- | --- |
-| `/model-config` | Open the saved-profile picker and apply the selected profile. Requires interactive UI. |
-| `/model-config <name>` | Apply a saved profile directly. |
-| `/model-config save <name>` | Save the active full configuration as a new profile. Refuses to overwrite an existing profile. |
-| `/model-config update <name>` | Replace an existing saved profile with the active full configuration. |
-| `/model-config edit [name]` | Open an editor for the active configuration, or for the named saved profile. An active edit is validated and applied transactionally. A saved-profile edit updates storage without applying it. Requires interactive UI. |
-| `/model-config delete <name>` | Confirm and delete a saved profile. Requires interactive UI. |
-| `/model-config list` | List saved profile names. |
-| `/model-config status` | Report the runtime, active path, saved-profile match or modified state, current live model, and on-disk default model. |
-| `/model-config restore [id]` | Restore a recovery directly by ID, or select one from the recovery picker. The picker requires interactive UI. |
-| `/model-config path [name]` | Print the active configuration path, or the named profile's stored configuration path. |
-| `/model-config help` | Print command usage. |
-
-Direct apply, save, update, list, status, path, and direct restore work without interactive UI. Editor, delete confirmation, and picker forms return guidance when UI is unavailable.
-
-## Live settings and restart behavior
-
-An apply replaces the full active configuration on disk. Pi or OMP updates the main live model and supported thinking level during the current session. Other settings in the snapshot may not take effect in that running process.
-
-Successful apply, restore, active edit, and status output includes:
+### Save and switch profiles
 
 ```text
-Restart Pi/OMP before relying on other changed settings.
+/model-config save daily
+/model-config save deep-reasoning
+
+/model-config daily
 ```
 
-Restart the runtime before depending on settings outside the reported live model subset.
-
-## Private storage and secrets
-
-The extension stores data below the active runtime directory returned by `getAgentDir()`:
-
-- `getAgentDir()/config-profiles/profiles/` contains saved profiles.
-- `getAgentDir()/config-profiles/recovery/` contains immutable recovery entries.
-- `getAgentDir()/config-profiles/state.json` records the latest applied profile or recovery state.
-
-On POSIX systems, managed directories use mode `0700` and managed files use mode `0600`. The store rejects symbolic links and non-regular managed files at its file boundaries.
-
-A profile is a full configuration snapshot. If the active configuration contains an API key, credential, token, or another secret, the saved profile and recovery can contain that value in plaintext. File permissions limit local access; the package does not encrypt profile contents. Do not publish, attach, or commit `config-profiles` data.
-
-Command output contains profile metadata, live targets, recovery IDs, and paths. It does not print saved configuration text. Dependency failures are mapped to fixed command or transaction stages so raw dependency errors do not disclose configuration contents.
-
-## Runtime and project scope
-
-The extension manages the supported agent-directory configuration selected from `getAgentDir()`:
-
-- Pi: `settings.json`
-- OMP: exactly one of `config.yml` or `config.yaml`
-
-It does not resolve or switch project-local configuration overrides. A missing agent-directory configuration or multiple supported agent-directory files produces a command-time diagnostic while `/model-config` remains registered.
-
-## Recovery and restore
-
-Before replacing the active file, an apply appends a recovery containing the displaced bytes and metadata. Recovery entries remain available after successful applies, failed applies, and restores.
-
-List or choose a recovery with:
+Saving creates a new profile and refuses to overwrite one. Use `update` when you want to replace it:
 
 ```text
+/model-config update daily
+```
+
+### Check the active configuration
+
+```text
+/model-config list
+/model-config status
+```
+
+`status` reports the runtime, active config path, matching profile, live model, and on-disk default model.
+
+### Edit and recover
+
+```text
+/model-config edit daily
 /model-config restore
 ```
 
-Restore a known recovery without a picker with:
+`edit` opens the profile in your editor. `restore` opens the recovery picker. You can also restore a known entry without interactive UI:
 
 ```text
 /model-config restore <id>
 ```
 
-Restore uses the same transaction path as profile apply: it preserves a new recovery of the displaced active file, replaces the active bytes, updates the live model subset, and compensates disk, live, and applied state if a later step fails.
+## Command reference
 
-## Uninstall and stored data
+| Command | Description |
+| --- | --- |
+| `/model-config` | Pick and apply a saved profile |
+| `/model-config <name>` | Apply a profile directly |
+| `/model-config save <name>` | Save the active configuration |
+| `/model-config update <name>` | Replace an existing profile |
+| `/model-config edit [name]` | Edit the active configuration or a profile |
+| `/model-config delete <name>` | Confirm and delete a profile |
+| `/model-config list` | List saved profiles |
+| `/model-config status` | Show the active configuration and model |
+| `/model-config restore [id]` | Pick or directly restore a recovery |
+| `/model-config path [name]` | Print an active or saved config path |
+| `/model-config help` | Show command usage |
 
-Uninstalling the package removes the installed extension but does not delete `getAgentDir()/config-profiles/`. Saved profiles, recovery entries, and applied state remain until you remove that directory yourself. Review its contents and retain any recovery you still need before deleting it.
+Profile names may contain letters, numbers, `.`, `_`, and `-`. They must start with a letter or number and cannot exceed 64 characters.
 
-## Development and verification
+Applying a profile replaces the full active configuration on disk. Pi and OMP update the live model and supported thinking level during the current session. Restart Pi/OMP before relying on other changed settings.
 
-Install the pinned development dependencies:
+## Storage and security
+
+The extension stores private data in three locations:
+
+```text
+getAgentDir()/config-profiles/profiles/
+getAgentDir()/config-profiles/recovery/
+getAgentDir()/config-profiles/state.json
+```
+
+On POSIX systems, it creates managed directories with mode `0700` and files with mode `0600`. It rejects symbolic links and non-regular managed files at storage boundaries.
+
+Profiles are plaintext copies of your complete configuration. They may contain API keys, tokens, or other secrets. Do not publish, attach, or commit the `config-profiles` directory.
+
+The extension manages `settings.json` for Pi and exactly one of `config.yml` or `config.yaml` for OMP. It does not switch project-local configuration overrides.
+
+Uninstalling the package does not delete `getAgentDir()/config-profiles/`. Remove that directory yourself only after keeping any profiles or recovery entries you still need.
+
+## Development
+
+Requires Node.js 20 or newer.
 
 ```sh
 npm ci
-```
-
-Run the CI-safe typecheck and unit-test gate. The command names each unit test explicitly and does not start the real Pi/OMP smoke:
-
-```sh
 npm run check
-```
-
-Inspect the publish allowlist with a package dry run:
-
-```sh
 npm run pack:check
 ```
 
-Run the opt-in isolated package-loading smoke when both `pi` and `omp` are installed locally:
+If both Pi and OMP are installed locally, run the isolated package-loading smoke test:
 
 ```sh
 npm run smoke
-```
-
-The smoke script runs the following harness:
-
-```sh
+# Equivalent direct harness command:
 npx tsx test/smoke/run-package-loading.mjs
 ```
 
-The harness creates temporary homes, agent directories, and project directories. It installs or links the local package into those fixtures, exercises both real CLIs without `--extension`, and removes the temporary root when complete. CI does not run this gate because its runners do not explicitly install and verify both CLIs.
+## License
+
+[MIT](LICENSE)
