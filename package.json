@@ -42,9 +42,10 @@
     ]
   },
   "scripts": {
-    "test": "tsx --test",
+    "test": "tsx --test test/package-contract.test.mjs test/atomic-write.test.ts test/profile-store.test.ts test/runtime-resolver.test.ts test/adapters.test.ts test/transaction.test.ts test/command-service.test.ts",
     "typecheck": "tsc --noEmit",
     "check": "npm run typecheck && npm test",
+    "smoke": "tsx test/smoke/run-package-loading.mjs",
     "pack:check": "npm pack --dry-run"
   },
   "engines": {

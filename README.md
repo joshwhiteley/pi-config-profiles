@@ -103,7 +103,7 @@ Install the pinned development dependencies:
 npm ci
 ```
 
-Run strict type checking and the unit tests:
+Run the CI-safe typecheck and unit-test gate. The command names each unit test explicitly and does not start the real Pi/OMP smoke:
 
 ```sh
 npm run check
@@ -115,10 +115,16 @@ Inspect the publish allowlist with a package dry run:
 npm run pack:check
 ```
 
-Run the isolated package-loading smoke test when both `pi` and `omp` are installed locally:
+Run the opt-in isolated package-loading smoke when both `pi` and `omp` are installed locally:
+
+```sh
+npm run smoke
+```
+
+The smoke script runs the following harness:
 
 ```sh
 npx tsx test/smoke/run-package-loading.mjs
 ```
 
-The smoke harness creates temporary homes, agent directories, and project directories. It installs or links the local package into those fixtures, exercises both real CLIs without `--extension`, and removes the temporary root when complete.
+The harness creates temporary homes, agent directories, and project directories. It installs or links the local package into those fixtures, exercises both real CLIs without `--extension`, and removes the temporary root when complete. CI does not run this gate because its runners do not explicitly install and verify both CLIs.

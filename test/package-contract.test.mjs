@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 const pkg = JSON.parse(
   await readFile(new URL("../package.json", import.meta.url), "utf8"),
@@ -17,6 +19,52 @@ const directDependencies = {
     typescript: "7.0.2",
   },
 };
+
+const projectRoot = fileURLToPath(new URL("../", import.meta.url));
+const unitTestFiles = [
+  "test/package-contract.test.mjs",
+  "test/atomic-write.test.ts",
+  "test/profile-store.test.ts",
+  "test/runtime-resolver.test.ts",
+  "test/adapters.test.ts",
+  "test/transaction.test.ts",
+  "test/command-service.test.ts",
+];
+
+async function packedFiles() {
+  const npm = process.platform === "win32" ? "npm.cmd" : "npm";
+  return new Promise((resolvePackedFiles, rejectPackedFiles) => {
+    const child = spawn(npm, ["pack", "--dry-run", "--json"], {
+      cwd: projectRoot,
+      shell: false,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk;
+    });
+    child.once("error", rejectPackedFiles);
+    child.once("close", (code) => {
+      if (code !== 0) {
+        rejectPackedFiles(new Error(`npm pack --dry-run --json exited ${code}: ${stderr}`));
+        return;
+      }
+      try {
+        const packed = JSON.parse(stdout);
+        assert.equal(packed.length, 1, "npm pack must report exactly one tarball manifest");
+        resolvePackedFiles(packed[0].files.map(({ path }) => path));
+      } catch (error) {
+        rejectPackedFiles(error);
+      }
+    });
+  });
+}
 
 test("publishes one Pi and OMP extension without lifecycle scripts", () => {
   assert.equal(pkg.name, "pi-config-profiles");
@@ -42,6 +90,20 @@ test("pins direct dependencies and publishes through an allowlist", () => {
     "LICENSE",
   ]);
   assert.equal(pkg.publishConfig.access, "public");
+});
+
+test("runs an explicit unit-only test command and keeps check scoped to typecheck plus units", () => {
+  assert.equal(
+    pkg.scripts.test,
+    `tsx --test ${unitTestFiles.join(" ")}`,
+    "npm test must name every unit file and must not auto-discover smoke tests",
+  );
+  assert.equal(pkg.scripts.check, "npm run typecheck && npm test");
+  assert.doesNotMatch(pkg.scripts.test, /(?:^|\s)test\/smoke(?:\/|\s|$)/);
+});
+
+test("exposes the isolated real-runtime smoke as an opt-in command", () => {
+  assert.equal(pkg.scripts.smoke, "tsx test/smoke/run-package-loading.mjs");
 });
 
 function escapeRegExp(value) {
@@ -155,47 +217,59 @@ test("runs a cross-platform release gate without caching private runtime state",
     "the CI matrix must exercise Node 20",
   );
 
+  for (const command of [
+    "npm ci --ignore-scripts",
+    "npm run check",
+    "npm run pack:check",
+  ]) {
+    assert.match(
+      workflow,
+      new RegExp(`^\\s*run:\\s*${escapeRegExp(command)}\\s*$`, "m"),
+      `CI must invoke ${command} literally`,
+    );
+  }
+
   assert.doesNotMatch(
     workflow,
     /(?:cache-dependency-path|path|key):[^\n]*(?:\.pi|\.omp|config-profiles|PI_CODING_AGENT_DIR)/i,
     "CI must not cache agent configuration, profiles, recovery files, or credentials",
   );
 
-  if (/npm run smoke/.test(workflow)) {
-    assert.match(
-      workflow,
-      /(?:npm install -g|brew install|choco install)[^\n]*(?:\bpi\b|omp)/i,
-      "a smoke job must install the required CLI binaries explicitly",
-    );
-    assert.match(workflow, /\bpi\s+--version\b/);
-    assert.match(workflow, /\bomp\s+--version\b/);
-  }
+  assert.doesNotMatch(
+    workflow,
+    /\bnpm\s+run\s+smoke\b/,
+    "CI must not run the real-runtime smoke until it can install both CLIs explicitly",
+  );
 });
 
-test("keeps release tarballs free of tests, local state, diagnostics, and credentials", () => {
-  const allowed = new Set(["extensions", "src", "README.md", "CHANGELOG.md", "LICENSE"]);
-  assert.equal(pkg.files.every((entry) => allowed.has(entry)), true);
+test("publishes only the actual public tarball allowlist", async () => {
+  const allowedRoots = new Set(["extensions", "src", "README.md", "CHANGELOG.md", "LICENSE"]);
+  assert.equal(pkg.files.every((entry) => allowedRoots.has(entry)), true);
 
-  for (const forbidden of [
-    "test",
-    "tests",
-    "spec",
-    "specs",
-    ".superpowers",
-    ".rpiv",
-    ".pi",
-    ".omp",
-    "profiles",
-    "config-profiles",
-    "logs",
-    "backups",
-    ".npmrc",
-    "npmrc",
-  ]) {
-    assert.equal(
-      pkg.files.some((entry) => entry === forbidden || entry.startsWith(`${forbidden}/`)),
-      false,
-      `tarball allowlist must exclude ${forbidden}`,
+  const files = await packedFiles();
+  const expected = [
+    "CHANGELOG.md",
+    "LICENSE",
+    "README.md",
+    "extensions/index.ts",
+    "extensions/public-api.d.ts",
+    "extensions/public-api.js",
+    "package.json",
+    "src/adapters.ts",
+    "src/atomic-write.ts",
+    "src/command-service.ts",
+    "src/profile-store.ts",
+    "src/runtime-resolver.ts",
+    "src/transaction.ts",
+    "src/types.ts",
+  ];
+  assert.deepEqual([...files].sort(), [...expected].sort());
+
+  for (const path of files) {
+    assert.doesNotMatch(
+      path,
+      /(?:^|\/)(?:test|tests|spec|specs|\.superpowers|\.rpiv|\.pi|\.omp|profiles|config-profiles|logs?|backups?)(?:\/|$)|(?:^|\/)(?:\.npmrc|npmrc|auth\.json|credentials?)(?:$|\/)/i,
+      `published tarball must exclude local state, diagnostics, tests, and credentials: ${path}`,
     );
   }
 });
