@@ -31,12 +31,27 @@ const unitTestFiles = [
   "test/command-service.test.ts",
 ];
 
-async function packedFiles() {
-  const npm = process.platform === "win32" ? "npm.cmd" : "npm";
-  return new Promise((resolvePackedFiles, rejectPackedFiles) => {
-    const child = spawn(npm, ["pack", "--dry-run", "--json"], {
-      cwd: projectRoot,
+function npmPackInvocation(platform, commandProcessor) {
+  if (platform === "win32") {
+    return {
+      command: commandProcessor || "cmd.exe",
+      args: ["/d", "/s", "/c", "npm.cmd pack --dry-run --json"],
       shell: false,
+    };
+  }
+  return {
+    command: "npm",
+    args: ["pack", "--dry-run", "--json"],
+    shell: false,
+  };
+}
+
+async function packedFiles() {
+  const invocation = npmPackInvocation(process.platform, process.env.ComSpec);
+  return new Promise((resolvePackedFiles, rejectPackedFiles) => {
+    const child = spawn(invocation.command, invocation.args, {
+      cwd: projectRoot,
+      shell: invocation.shell,
       stdio: ["ignore", "pipe", "pipe"],
     });
     let stdout = "";
@@ -104,6 +119,26 @@ test("runs an explicit unit-only test command and keeps check scoped to typechec
 
 test("exposes the isolated real-runtime smoke as an opt-in command", () => {
   assert.equal(pkg.scripts.smoke, "tsx test/smoke/run-package-loading.mjs");
+});
+
+test("constructs a cmd-mediated Windows npm dry-run without shell execution", () => {
+  assert.deepEqual(npmPackInvocation("linux"), {
+    command: "npm",
+    args: ["pack", "--dry-run", "--json"],
+    shell: false,
+  });
+
+  for (const commandProcessor of ["C:\\Windows\\System32\\cmd.exe", undefined]) {
+    assert.deepEqual(
+      npmPackInvocation("win32", commandProcessor),
+      {
+        command: commandProcessor ?? "cmd.exe",
+        args: ["/d", "/s", "/c", "npm.cmd pack --dry-run --json"],
+        shell: false,
+      },
+      "Windows must invoke npm.cmd through ComSpec/cmd.exe with fixed arguments rather than directly spawning npm.cmd",
+    );
+  }
 });
 
 function escapeRegExp(value) {
