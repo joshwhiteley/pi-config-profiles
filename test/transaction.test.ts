@@ -18,6 +18,16 @@ import {
 import type { AppliedState, ApplyResult, ConfigSnapshot } from "../src/types.js";
 
 const SECRET_SENTINEL = "SECRET_SENTINEL_must_not_escape_transaction_errors";
+const MODEL_UPDATE_AFTER_POSSIBLE_MUTATION =
+  "Live model update failed after possible mutation.";
+const THINKING_UPDATE_AFTER_POSSIBLE_MUTATION =
+  "Live thinking update failed after possible mutation.";
+const MODEL_ROLLBACK_FAILURE = "Live model rollback failed.";
+const THINKING_INSPECTION_ROLLBACK_FAILURE =
+  "Current thinking level could not be read during rollback.";
+const THINKING_ROLLBACK_FAILURE = "Live thinking rollback failed.";
+const STATE_PERSISTENCE_AFTER_POSSIBLE_MUTATION =
+  "Applied-state persistence failure after possible mutation.";
 const fixedTime = new Date("2026-07-10T14:00:00.000Z");
 const originalMode = 0o640;
 
@@ -390,6 +400,30 @@ async function assertStaticLocationRejection(
     return true;
   });
 }
+function assertNoSecretsInProfileApplyError(
+  error: ProfileApplyError,
+  secrets: readonly string[],
+): void {
+  const errorSurfaces = [
+    error.primaryFailure,
+    error.diskRollbackFailure,
+    error.stateRollbackFailure,
+    ...error.liveRollbackFailures,
+    error.recoveryPath,
+    error.message,
+  ];
+
+  for (const secret of secrets) {
+    for (const surface of errorSurfaces) {
+      assert.equal(
+        surface?.includes(secret) ?? false,
+        false,
+        "no structured or public transaction error surface may expose a live-runtime secret",
+      );
+    }
+  }
+}
+
 
 test("rejects a malformed named-recovery candidate before reading recovery or applying side effects", async (t) => {
   const fixture = await temporaryFixture(t);
@@ -478,7 +512,7 @@ for (const preflightCase of [
 test("stops after a recovery-write failure without replacing the active config or mutating live or applied state", async (t) => {
   const fixture = await temporaryFixture(t);
   const candidate = fixture.candidate();
-  fixture.store.failRecoveryWrite = new Error("recovery write failure");
+  fixture.store.failRecoveryWrite = new Error(`recovery write failure: ${SECRET_SENTINEL}`);
 
   await assertRedactedRejection(() =>
     transaction(fixture).apply(candidate, { profileName: "candidate-profile" }),
@@ -623,7 +657,7 @@ test("reports the primary failure separately from disk and live rollback failure
   await fixture.store.writeState(priorState);
   fixture.events.length = 0;
   const candidate = fixture.candidate();
-  fixture.writer.rollbackFailure = new Error("rollback disk failure");
+  fixture.writer.rollbackFailure = new Error(`rollback disk failure: ${SECRET_SENTINEL}`);
   fixture.live.failSetThinking = (level) =>
     level === "high" ? new Error("primary live thinking failure") : undefined;
   fixture.live.failSetModel = (model) =>
@@ -640,10 +674,10 @@ test("reports the primary failure separately from disk and live rollback failure
 
   assert.ok(caught instanceof ProfileApplyError);
   assert.match(caught.message, /primary/i);
-  assert.match(caught.message, /primary live thinking failure/i);
+  assert.equal(caught.primaryFailure, THINKING_UPDATE_AFTER_POSSIBLE_MUTATION);
   assert.match(caught.message, /rollback/i);
   assert.match(caught.message, /rollback disk failure/i);
-  assert.match(caught.message, /rollback live model failure/i);
+  assert.deepEqual(caught.liveRollbackFailures, [MODEL_ROLLBACK_FAILURE]);
   assert.equal(caught.message.includes(SECRET_SENTINEL), false);
   const recovery = (await fixture.store.listRecovery())[0];
   assert.ok(recovery, "the recovery record must survive even if rollback also fails");
@@ -664,7 +698,7 @@ test("preserves the original active bytes and mode when an atomic replacement is
   };
   await fixture.store.writeState(priorState);
   fixture.events.length = 0;
-  fixture.writer.primaryFailure = new Error("interrupted active rename");
+  fixture.writer.primaryFailure = new Error(`interrupted active rename: ${SECRET_SENTINEL}`);
   const candidate = fixture.candidate();
 
   await assertRedactedRejection(() =>
@@ -1020,7 +1054,7 @@ test("rolls disk and live state back when setModel rejects after mutating the ca
   }
 
   assert.ok(caught instanceof ProfileApplyError);
-  assert.match(caught.primaryFailure, /rejected the selected model/i);
+  assert.equal(caught.primaryFailure, MODEL_UPDATE_AFTER_POSSIBLE_MUTATION);
   await assertExactActiveFile(fixture);
   assert.equal(fixture.live.currentModel, fixture.oldModel);
   assert.equal(fixture.live.thinkingLevel, "minimal");
@@ -1100,11 +1134,7 @@ test("reports a failed prior-thinking restoration separately while retaining the
 
   assert.ok(caught instanceof ProfileApplyError);
   assert.match(caught.primaryFailure, /state persistence failure/i);
-  assert.ok(
-    caught.liveRollbackFailures.some((failure) =>
-      failure.includes("prior thinking restoration failure"),
-    ),
-  );
+  assert.deepEqual(caught.liveRollbackFailures, [THINKING_ROLLBACK_FAILURE]);
   assert.equal(caught.message.includes(SECRET_SENTINEL), false);
   await assertExactActiveFile(fixture);
   const recovery = (await fixture.store.listRecovery())[0];
@@ -1188,7 +1218,7 @@ test("redacts successful authentication credentials and candidate model secrets 
   }
 
   assert.ok(caught instanceof ProfileApplyError);
-  assert.match(caught.primaryFailure, /candidate model activation failed/i);
+  assert.equal(caught.primaryFailure, MODEL_UPDATE_AFTER_POSSIBLE_MUTATION);
   for (const privateValue of [
     apiKey,
     candidateModelSecret,
@@ -1233,7 +1263,7 @@ test("redacts an entire API key when a candidate model value prefixes it in a po
   }
 
   assert.ok(caught instanceof ProfileApplyError);
-  assert.match(caught.primaryFailure, /candidate model activation failed/i);
+  assert.equal(caught.primaryFailure, MODEL_UPDATE_AFTER_POSSIBLE_MUTATION);
   for (const secretFragment of [apiKey, "UNIQUE_API_SECRET"]) {
     assert.equal(
       caught.primaryFailure.includes(secretFragment),
@@ -1309,11 +1339,7 @@ test("redacts successful authentication credentials and prior model secrets from
     false,
     "the primary failure must remain distinct from rollback failures",
   );
-  assert.ok(
-    caught.liveRollbackFailures.some((failure) =>
-      failure.includes("prior model restoration failed"),
-    ),
-  );
+  assert.deepEqual(caught.liveRollbackFailures, [MODEL_ROLLBACK_FAILURE]);
   for (const privateValue of [apiKey, priorModelSecret]) {
     assert.equal(
       caught.liveRollbackFailures.every((failure) => !failure.includes(privateValue)),
@@ -1405,4 +1431,289 @@ test("reports a sanitized state rollback failure separately after an uncertain s
   const [recovery] = await fixture.store.listRecovery();
   assert.ok(recovery);
   assert.equal(caught.recoveryPath, recovery.path);
+});
+
+test("uses a fixed stage after a cyclic candidate model fails live update", async (t) => {
+  const fixture = await temporaryFixture(t);
+  const candidateSecret = "TASK4_CYCLIC_CANDIDATE_LEAF_SECRET_MUST_NOT_LEAK";
+  const candidate = fixture.candidate();
+  const candidateModel = fixture.live.addModel("acme", "candidate-model", "candidate-key");
+  const cycle: { readonly secret: string; self?: unknown } = { secret: candidateSecret };
+  cycle.self = cycle;
+  Object.defineProperty(candidateModel, "hostileCycle", {
+    enumerable: true,
+    value: cycle,
+  });
+  fixture.live.failSetModel = (model) =>
+    model === candidateModel
+      ? new Error(`candidate cycle live update failed: ${candidateSecret}`)
+      : undefined;
+
+  let caught: unknown;
+  try {
+    await transaction(fixture).apply(candidate, { profileName: "candidate-profile" });
+  } catch (error) {
+    caught = error;
+  }
+
+  assert.ok(caught instanceof ProfileApplyError);
+  assert.equal(caught.primaryFailure, MODEL_UPDATE_AFTER_POSSIBLE_MUTATION);
+  assertNoSecretsInProfileApplyError(caught, [candidateSecret]);
+  await assertExactActiveFile(fixture);
+  assert.equal(fixture.live.currentModel, fixture.oldModel);
+  assert.equal(fixture.live.thinkingLevel, "minimal");
+  assert.equal(await fixture.store.readState(), undefined);
+});
+
+test("does not invoke a candidate model accessor before a fixed thinking-update failure", async (t) => {
+  const fixture = await temporaryFixture(t);
+  const candidateSecret = "TASK4_ACCESSOR_CANDIDATE_SECRET_MUST_NOT_LEAK";
+  const candidate = fixture.candidate();
+  const candidateModel = fixture.live.addModel("acme", "candidate-model", "candidate-key");
+  let accessorCalls = 0;
+  Object.defineProperty(candidateModel, "hostileCredential", {
+    enumerable: true,
+    get() {
+      accessorCalls += 1;
+      throw new Error("candidate model accessors must not be invoked for error sanitization");
+    },
+  });
+  fixture.live.failSetThinking = (level) =>
+    level === "high"
+      ? new Error(`candidate thinking update failed: ${candidateSecret}`)
+      : undefined;
+
+  let caught: unknown;
+  try {
+    await transaction(fixture).apply(candidate, { profileName: "candidate-profile" });
+  } catch (error) {
+    caught = error;
+  }
+
+  assert.ok(caught instanceof ProfileApplyError);
+  assert.equal(accessorCalls, 0, "model accessors must not run while handling transaction errors");
+  assertNoSecretsInProfileApplyError(caught, [candidateSecret]);
+  assert.equal(caught.primaryFailure, THINKING_UPDATE_AFTER_POSSIBLE_MUTATION);
+  await assertExactActiveFile(fixture);
+  assert.equal(fixture.live.currentModel, fixture.oldModel);
+  assert.equal(fixture.live.thinkingLevel, "minimal");
+  assert.equal(await fixture.store.readState(), undefined);
+});
+
+test("does not inspect an ownKeys-trapping candidate model before a fixed model-update failure", async (t) => {
+  const fixture = await temporaryFixture(t);
+  const candidateSecret = "TASK4_OWN_KEYS_CANDIDATE_SECRET_MUST_NOT_LEAK";
+  const candidate = fixture.candidate();
+  const candidateTarget: LiveModel = {
+    provider: "acme",
+    modelId: "candidate-model",
+    name: "candidate-model",
+  };
+  let ownKeysCalls = 0;
+  const candidateModel = new Proxy(candidateTarget, {
+    ownKeys() {
+      ownKeysCalls += 1;
+      throw new Error("candidate model ownKeys trap must not run for error sanitization");
+    },
+  });
+  const runtime = liveRuntimeWith(fixture, {
+    resolveModel: (provider, modelId) =>
+      provider === "acme" && modelId === "candidate-model"
+        ? candidateModel
+        : fixture.live.resolveModel(provider, modelId),
+    getApiKey: async (model) =>
+      model === candidateModel ? "candidate-key" : fixture.live.getApiKey(model),
+    setModel: async (model) => {
+      fixture.live.currentModel = model;
+      if (model === candidateModel) {
+        throw new Error(`candidate model update failed: ${candidateSecret}`);
+      }
+      return true;
+    },
+  });
+
+  let caught: unknown;
+  try {
+    await transaction(fixture, { liveRuntime: runtime }).apply(candidate, {
+      profileName: "candidate-profile",
+    });
+  } catch (error) {
+    caught = error;
+  }
+
+  assert.ok(caught instanceof ProfileApplyError);
+  assert.equal(ownKeysCalls, 0, "model error sanitization must not enumerate candidate-model keys");
+  assert.equal(caught.primaryFailure, MODEL_UPDATE_AFTER_POSSIBLE_MUTATION);
+  assertNoSecretsInProfileApplyError(caught, [candidateSecret]);
+  await assertExactActiveFile(fixture);
+  assert.equal(fixture.live.currentModel, fixture.oldModel);
+  assert.equal(fixture.live.thinkingLevel, "minimal");
+  assert.equal(await fixture.store.readState(), undefined);
+});
+
+test("completes a deeply acyclic candidate model failure without leaking its leaf secret", async (t) => {
+  const fixture = await temporaryFixture(t);
+  const candidateSecret = "TASK4_DEEP_CANDIDATE_LEAF_SECRET_MUST_NOT_LEAK";
+  const candidate = fixture.candidate();
+  const candidateModel = fixture.live.addModel("acme", "candidate-model", "candidate-key");
+  let chain: { next?: unknown; secret?: string } = { secret: candidateSecret };
+  for (let depth = 0; depth < 20_000; depth += 1) {
+    chain = { next: chain };
+  }
+  Object.defineProperty(candidateModel, "deepMetadata", {
+    enumerable: true,
+    value: chain,
+  });
+  fixture.live.failSetModel = (model) =>
+    model === candidateModel
+      ? new Error(`deep candidate model update failed: ${candidateSecret}`)
+      : undefined;
+
+  let caught: unknown;
+  try {
+    await transaction(fixture).apply(candidate, { profileName: "candidate-profile" });
+  } catch (error) {
+    caught = error;
+  }
+
+  assert.ok(caught instanceof ProfileApplyError);
+  assertNoSecretsInProfileApplyError(caught, [candidateSecret]);
+  assert.equal(caught.primaryFailure, MODEL_UPDATE_AFTER_POSSIBLE_MUTATION);
+  await assertExactActiveFile(fixture);
+  assert.equal(fixture.live.currentModel, fixture.oldModel);
+  assert.equal(fixture.live.thinkingLevel, "minimal");
+  assert.equal(await fixture.store.readState(), undefined);
+});
+
+test("does not inspect a descriptor-trapping prior model before a fixed model-rollback failure", async (t) => {
+  const fixture = await temporaryFixture(t);
+  const priorSecret = "TASK4_DESCRIPTOR_PRIOR_SECRET_MUST_NOT_LEAK";
+  const priorTarget: LiveModel = {
+    provider: "acme",
+    modelId: "old-model",
+    name: "old-model",
+  };
+  Object.defineProperty(priorTarget, "privateMetadata", {
+    enumerable: true,
+    value: { secret: priorSecret },
+  });
+  let descriptorCalls = 0;
+  const priorModel = new Proxy(priorTarget, {
+    getOwnPropertyDescriptor() {
+      descriptorCalls += 1;
+      throw new Error("prior model descriptor trap must not run for error sanitization");
+    },
+  });
+  fixture.live.currentModel = priorModel;
+  fixture.store.failStateWrite = new Error("state persistence failed");
+  const candidate = fixture.candidate();
+  const runtime = liveRuntimeWith(fixture, {
+    setModel: async (model) => {
+      fixture.live.currentModel = model;
+      if (model === priorModel) {
+        throw new Error(`prior model rollback failed: ${priorSecret}`);
+      }
+      return true;
+    },
+  });
+
+  let caught: unknown;
+  try {
+    await transaction(fixture, { liveRuntime: runtime }).apply(candidate, {
+      profileName: "candidate-profile",
+    });
+  } catch (error) {
+    caught = error;
+  }
+
+  assert.ok(caught instanceof ProfileApplyError);
+  assert.equal(descriptorCalls, 0, "model error sanitization must not inspect prior-model descriptors");
+  assert.equal(caught.primaryFailure, STATE_PERSISTENCE_AFTER_POSSIBLE_MUTATION);
+  assert.deepEqual(caught.liveRollbackFailures, [MODEL_ROLLBACK_FAILURE]);
+  assertNoSecretsInProfileApplyError(caught, [priorSecret]);
+  await assertExactActiveFile(fixture);
+  assert.equal(fixture.live.currentModel, priorModel);
+  assert.equal(fixture.live.thinkingLevel, "minimal");
+  assert.equal(await fixture.store.readState(), undefined);
+});
+
+test("does not invoke a prior model accessor before a fixed thinking-rollback failure", async (t) => {
+  const fixture = await temporaryFixture(t);
+  const priorSecret = "TASK4_ACCESSOR_PRIOR_SECRET_MUST_NOT_LEAK";
+  const priorModel: LiveModel = {
+    provider: "acme",
+    modelId: "old-model",
+    name: "old-model",
+  };
+  let accessorCalls = 0;
+  Object.defineProperty(priorModel, "hostileCredential", {
+    enumerable: true,
+    get() {
+      accessorCalls += 1;
+      throw new Error("prior model accessors must not be invoked for error sanitization");
+    },
+  });
+  fixture.live.currentModel = priorModel;
+  fixture.store.failStateWrite = new Error("state persistence failed");
+  fixture.live.failSetThinking = (level) =>
+    level === "minimal"
+      ? new Error(`prior thinking rollback failed: ${priorSecret}`)
+      : undefined;
+  const candidate = fixture.candidate();
+
+  let caught: unknown;
+  try {
+    await transaction(fixture).apply(candidate, { profileName: "candidate-profile" });
+  } catch (error) {
+    caught = error;
+  }
+
+  assert.ok(caught instanceof ProfileApplyError);
+  assert.equal(accessorCalls, 0, "model accessors must not run while handling rollback errors");
+  assert.equal(caught.primaryFailure, STATE_PERSISTENCE_AFTER_POSSIBLE_MUTATION);
+  assertNoSecretsInProfileApplyError(caught, [priorSecret]);
+  assert.deepEqual(caught.liveRollbackFailures, [THINKING_ROLLBACK_FAILURE]);
+  await assertExactActiveFile(fixture);
+  assert.equal(fixture.live.currentModel, priorModel);
+  assert.equal(fixture.live.thinkingLevel, "minimal");
+  assert.equal(await fixture.store.readState(), undefined);
+});
+
+test("uses a fixed thinking-inspection stage when rollback cannot read the current level", async (t) => {
+  const fixture = await temporaryFixture(t);
+  const primarySecret = "TASK4_THINKING_INSPECTION_PRIMARY_SECRET_MUST_NOT_LEAK";
+  const inspectionSecret = "TASK4_THINKING_INSPECTION_SECRET_MUST_NOT_LEAK";
+  const candidate = fixture.candidate();
+  let capturedPriorThinking = false;
+  fixture.live.failSetModel = (model) =>
+    model.modelId === "candidate-model"
+      ? new Error(`candidate model update failed: ${primarySecret}`)
+      : undefined;
+  const runtime = liveRuntimeWith(fixture, {
+    getThinkingLevel: () => {
+      if (!capturedPriorThinking) {
+        capturedPriorThinking = true;
+        return "minimal";
+      }
+      throw new Error(`rollback thinking inspection failed: ${inspectionSecret}`);
+    },
+  });
+
+  let caught: unknown;
+  try {
+    await transaction(fixture, { liveRuntime: runtime }).apply(candidate, {
+      profileName: "candidate-profile",
+    });
+  } catch (error) {
+    caught = error;
+  }
+
+  assert.ok(caught instanceof ProfileApplyError);
+  assertNoSecretsInProfileApplyError(caught, [primarySecret, inspectionSecret]);
+  assert.equal(caught.primaryFailure, MODEL_UPDATE_AFTER_POSSIBLE_MUTATION);
+  assert.deepEqual(caught.liveRollbackFailures, [THINKING_INSPECTION_ROLLBACK_FAILURE]);
+  await assertExactActiveFile(fixture);
+  assert.equal(fixture.live.currentModel, fixture.oldModel);
+  assert.equal(fixture.live.thinkingLevel, "minimal");
+  assert.equal(await fixture.store.readState(), undefined);
 });

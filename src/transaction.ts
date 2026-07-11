@@ -114,7 +114,7 @@ export class ProfileTransaction<ModelT> {
         redactions,
       );
     }
-    collectStringValues(parsedCandidate, redactions);
+    collectConfigStringValues(parsedCandidate, redactions);
 
     let liveTarget: LiveTarget;
     try {
@@ -132,7 +132,6 @@ export class ProfileTransaction<ModelT> {
     } catch {
       throw this.applyError(new Error("Model resolution failed."), redactions);
     }
-    collectStringValues(candidateModel, redactions);
 
     let apiKey: string | undefined;
     try {
@@ -186,7 +185,7 @@ export class ProfileTransaction<ModelT> {
     }
     redactions.add(originalText);
     try {
-      collectStringValues(this.dependencies.adapter.parse(originalText), redactions);
+      collectConfigStringValues(this.dependencies.adapter.parse(originalText), redactions);
     } catch {
       // The exact active source is still recoverable even when it cannot be parsed.
     }
@@ -204,7 +203,6 @@ export class ProfileTransaction<ModelT> {
     } catch {
       throw this.applyError(new Error("Current live model could not be read."), redactions);
     }
-    collectStringValues(previousModel, redactions);
 
     let previousThinkingLevel: string | undefined;
     try {
@@ -248,12 +246,14 @@ export class ProfileTransaction<ModelT> {
     let modelMutationAttempted = false;
     let thinkingMutationAttempted = false;
     let stateMutationAttempted = false;
+    let primaryFailure = "Live model update failed after possible mutation.";
     try {
       modelMutationAttempted = true;
       if (!(await this.dependencies.liveRuntime.setModel(candidateModel))) {
         throw new Error("The live runtime rejected the selected model.");
       }
       if (liveTarget.thinkingLevel !== undefined) {
+        primaryFailure = "Live thinking update failed after possible mutation.";
         thinkingMutationAttempted = true;
         this.dependencies.liveRuntime.setThinkingLevel(liveTarget.thinkingLevel);
       }
@@ -264,25 +264,23 @@ export class ProfileTransaction<ModelT> {
         appliedSha256: candidate.sha256,
         appliedAt: new Date().toISOString(),
       };
+      primaryFailure = "Applied-state persistence failure after possible mutation.";
       stateMutationAttempted = true;
       await this.dependencies.store.writeState(state);
-    } catch (error) {
+    } catch {
       const diskRollback = await this.rollbackDisk(originalBytes, originalMode, redactions);
       const liveRollback = await this.rollbackLive(
         previousModel,
         previousThinkingLevel,
         modelMutationAttempted,
         thinkingMutationAttempted,
-        redactions,
       );
       const stateRollback = stateMutationAttempted
         ? await this.rollbackState(previousState)
         : undefined;
-      const primaryFailure = stateMutationAttempted
-        ? new Error("Applied-state persistence failure after possible mutation.")
-        : error;
+      const fixedPrimaryFailure = new Error(primaryFailure);
       throw this.applyError(
-        primaryFailure,
+        fixedPrimaryFailure,
         redactions,
         recovery.path,
         diskRollback,
@@ -378,7 +376,6 @@ export class ProfileTransaction<ModelT> {
     previousThinkingLevel: string | undefined,
     modelMutationAttempted: boolean,
     thinkingMutationAttempted: boolean,
-    redactions: ReadonlySet<string>,
   ): Promise<string[]> {
     const failures: string[] = [];
     if (modelMutationAttempted) {
@@ -389,8 +386,8 @@ export class ProfileTransaction<ModelT> {
           if (!(await this.dependencies.liveRuntime.setModel(previousModel))) {
             throw new Error("The live runtime rejected the prior model.");
           }
-        } catch (error) {
-          failures.push(describeError(error, redactions));
+        } catch {
+          failures.push("Live model rollback failed.");
         }
       }
     }
@@ -412,8 +409,8 @@ export class ProfileTransaction<ModelT> {
         if (shouldRestoreThinking) {
           try {
             this.dependencies.liveRuntime.setThinkingLevel(previousThinkingLevel);
-          } catch (error) {
-            failures.push(describeError(error, redactions));
+          } catch {
+            failures.push("Live thinking rollback failed.");
           }
         }
       }
@@ -458,36 +455,36 @@ function sha256(content: string | Uint8Array): string {
   return createHash("sha256").update(content).digest("hex");
 }
 
-function collectStringValues(
-  value: unknown,
-  output: Set<string>,
-  seen = new WeakSet<object>(),
-): void {
-  if (typeof value === "string") {
-    if (value.length > 0) output.add(value);
-    return;
-  }
-  if (typeof value !== "object" || value === null || seen.has(value)) return;
-  seen.add(value);
 
-  let keys: PropertyKey[];
-  try {
-    keys = Reflect.ownKeys(value);
-  } catch {
-    return;
-  }
-  for (const key of keys) {
-    let descriptor: PropertyDescriptor | undefined;
+function collectConfigStringValues(value: unknown, output: Set<string>): void {
+  const pending = [value];
+  const seen = new WeakSet<object>();
+
+  while (pending.length > 0) {
+    const current = pending.pop();
+    if (typeof current === "string") {
+      if (current.length > 0) output.add(current);
+      continue;
+    }
+    if (typeof current !== "object" || current === null || seen.has(current)) continue;
+    seen.add(current);
+
+    let keys: PropertyKey[];
     try {
-      descriptor = Object.getOwnPropertyDescriptor(value, key);
+      keys = Reflect.ownKeys(current);
     } catch {
       continue;
     }
-    if (descriptor === undefined || !Object.hasOwn(descriptor, "value")) continue;
-    try {
-      collectStringValues(descriptor.value, output, seen);
-    } catch {
-      // A hostile or excessively deep model value must not break the transaction.
+    for (const key of keys) {
+      let descriptor: PropertyDescriptor | undefined;
+      try {
+        descriptor = Object.getOwnPropertyDescriptor(current, key);
+      } catch {
+        continue;
+      }
+      if (descriptor !== undefined && Object.hasOwn(descriptor, "value")) {
+        pending.push(descriptor.value);
+      }
     }
   }
 }
