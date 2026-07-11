@@ -132,6 +132,7 @@ export class ProfileTransaction<ModelT> {
     } catch {
       throw this.applyError(new Error("Model resolution failed."), redactions);
     }
+    collectStringValues(candidateModel, redactions);
 
     let apiKey: string | undefined;
     try {
@@ -139,12 +140,15 @@ export class ProfileTransaction<ModelT> {
     } catch {
       throw this.applyError(new Error("Model authentication failed."), redactions);
     }
-    if (apiKey === undefined || apiKey.trim().length === 0) {
+    const normalizedApiKey = apiKey?.trim();
+    if (apiKey === undefined || normalizedApiKey === undefined || normalizedApiKey.length === 0) {
       throw this.applyError(
         new Error("The selected model is not authenticated."),
         redactions,
       );
     }
+    redactions.add(apiKey);
+    redactions.add(normalizedApiKey);
 
     if (source.recoveryId !== undefined) {
       let namedRecovery: RecoveryEntry;
@@ -200,6 +204,7 @@ export class ProfileTransaction<ModelT> {
     } catch {
       throw this.applyError(new Error("Current live model could not be read."), redactions);
     }
+    collectStringValues(previousModel, redactions);
 
     let previousThinkingLevel: string | undefined;
     try {
@@ -271,10 +276,13 @@ export class ProfileTransaction<ModelT> {
         redactions,
       );
       const stateRollback = stateMutationAttempted
-        ? await this.rollbackState(previousState, redactions)
+        ? await this.rollbackState(previousState)
         : undefined;
+      const primaryFailure = stateMutationAttempted
+        ? new Error("Applied-state persistence failure after possible mutation.")
+        : error;
       throw this.applyError(
-        error,
+        primaryFailure,
         redactions,
         recovery.path,
         diskRollback,
@@ -415,7 +423,6 @@ export class ProfileTransaction<ModelT> {
 
   private async rollbackState(
     previousState: AppliedState | undefined,
-    redactions: ReadonlySet<string>,
   ): Promise<string | undefined> {
     try {
       if (previousState === undefined) {
@@ -424,8 +431,8 @@ export class ProfileTransaction<ModelT> {
         await this.dependencies.store.writeState(previousState);
       }
       return undefined;
-    } catch (error) {
-      return describeError(error, redactions);
+    } catch {
+      return "Applied-state rollback failed.";
     }
   }
 
@@ -451,15 +458,37 @@ function sha256(content: string | Uint8Array): string {
   return createHash("sha256").update(content).digest("hex");
 }
 
-function collectStringValues(value: unknown, output: Set<string>, seen = new WeakSet<object>()): void {
+function collectStringValues(
+  value: unknown,
+  output: Set<string>,
+  seen = new WeakSet<object>(),
+): void {
   if (typeof value === "string") {
     if (value.length > 0) output.add(value);
     return;
   }
   if (typeof value !== "object" || value === null || seen.has(value)) return;
   seen.add(value);
-  for (const nested of Array.isArray(value) ? value : Object.values(value)) {
-    collectStringValues(nested, output, seen);
+
+  let keys: PropertyKey[];
+  try {
+    keys = Reflect.ownKeys(value);
+  } catch {
+    return;
+  }
+  for (const key of keys) {
+    let descriptor: PropertyDescriptor | undefined;
+    try {
+      descriptor = Object.getOwnPropertyDescriptor(value, key);
+    } catch {
+      continue;
+    }
+    if (descriptor === undefined || !Object.hasOwn(descriptor, "value")) continue;
+    try {
+      collectStringValues(descriptor.value, output, seen);
+    } catch {
+      // A hostile or excessively deep model value must not break the transaction.
+    }
   }
 }
 

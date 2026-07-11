@@ -31,6 +31,7 @@ interface LiveModel {
   readonly provider: string;
   readonly modelId: string;
   readonly name: string;
+  readonly providerCredential?: string;
 }
 
 interface ApplySource {
@@ -73,12 +74,17 @@ class RecordingStore extends ProfileStore {
 
 class CommitThenThrowStateStore extends RecordingStore {
   failAfterStateWrite: Error | undefined;
+  failRollbackStateWrite: Error | undefined;
 
   override async writeState(state: AppliedState): Promise<void> {
     await super.writeState(state);
-    const failure = this.failAfterStateWrite;
+    const primaryFailure = this.failAfterStateWrite;
     this.failAfterStateWrite = undefined;
-    if (failure !== undefined) throw failure;
+    if (primaryFailure !== undefined) throw primaryFailure;
+
+    const rollbackFailure = this.failRollbackStateWrite;
+    this.failRollbackStateWrite = undefined;
+    if (rollbackFailure !== undefined) throw rollbackFailure;
   }
 }
 
@@ -101,8 +107,18 @@ class FakeLiveRuntime implements LiveRuntime<LiveModel> {
     this.thinkingLevel = originalThinking;
   }
 
-  addModel(provider: string, modelId: string, apiKey: string | undefined): LiveModel {
-    const model = { provider, modelId, name: modelId };
+  addModel(
+    provider: string,
+    modelId: string,
+    apiKey: string | undefined,
+    providerCredential?: string,
+  ): LiveModel {
+    const model: LiveModel = {
+      provider,
+      modelId,
+      name: modelId,
+      ...(providerCredential === undefined ? {} : { providerCredential }),
+    };
     this.models.set(this.key(provider, modelId), model);
     this.apiKeys.set(model, apiKey);
     return model;
@@ -1149,4 +1165,200 @@ test("rejects a candidate that does not match its named recovery before any tran
   assert.equal(fixture.events.includes("recovery-write"), false);
   assert.equal(fixture.events.includes("active-replace"), false);
   assert.equal(fixture.events.includes("state-write"), false);
+});
+
+test("redacts successful authentication credentials and candidate model secrets from later primary live failures", async (t) => {
+  const fixture = await temporaryFixture(t);
+  const apiKey = "TASK4_SUCCESSFUL_AUTH_API_KEY_MUST_NOT_LEAK";
+  const candidateModelSecret = "TASK4_CANDIDATE_MODEL_CREDENTIAL_MUST_NOT_LEAK";
+  const candidate = fixture.candidate();
+  fixture.live.addModel("acme", "candidate-model", apiKey, candidateModelSecret);
+  fixture.live.failSetModel = (model) =>
+    model.modelId === "candidate-model"
+      ? new Error(
+          `candidate model activation failed for ${apiKey}; credential ${model.providerCredential}`,
+        )
+      : undefined;
+
+  let caught: unknown;
+  try {
+    await transaction(fixture).apply(candidate, { profileName: "candidate-profile" });
+  } catch (error) {
+    caught = error;
+  }
+
+  assert.ok(caught instanceof ProfileApplyError);
+  assert.match(caught.primaryFailure, /candidate model activation failed/i);
+  for (const privateValue of [
+    apiKey,
+    candidateModelSecret,
+    candidate.text,
+    fixture.originalText,
+  ]) {
+    assert.equal(
+      caught.primaryFailure.includes(privateValue),
+      false,
+      "the primary failure must redact credentials, model secrets, and configuration source",
+    );
+    assert.equal(
+      caught.message.includes(privateValue),
+      false,
+      "the public failure message must redact credentials, model secrets, and configuration source",
+    );
+  }
+  await assertExactActiveFile(fixture);
+  assert.equal(fixture.live.currentModel, fixture.oldModel);
+  assert.equal(fixture.live.thinkingLevel, "minimal");
+  assert.equal(await fixture.store.readState(), undefined);
+  const [recovery] = await fixture.store.listRecovery();
+  assert.ok(recovery);
+  assert.equal(caught.recoveryPath, recovery.path);
+});
+
+test("redacts successful authentication credentials and prior model secrets from failed live rollback", async (t) => {
+  const fixture = await temporaryFixture(
+    t,
+    (root, events) => new CommitThenThrowStateStore(root, events),
+  );
+  const committingStore = fixture.store as CommitThenThrowStateStore;
+  const apiKey = "TASK4_ROLLBACK_AUTH_API_KEY_MUST_NOT_LEAK";
+  const priorModelSecret = "TASK4_PRIOR_MODEL_CREDENTIAL_MUST_NOT_LEAK";
+  const priorModel = fixture.live.addModel(
+    "acme",
+    "old-model",
+    "old-key",
+    priorModelSecret,
+  );
+  fixture.live.currentModel = priorModel;
+  const candidate = fixture.candidate();
+  fixture.live.addModel("acme", "candidate-model", apiKey);
+  const priorState: AppliedState = {
+    schemaVersion: 1,
+    profileName: "before-live-rollback-redaction",
+    appliedSha256: sha256("before-live-rollback-redaction"),
+    appliedAt: "2026-07-10T14:07:00.000Z",
+  };
+  await fixture.store.writeState(priorState);
+  fixture.events.length = 0;
+  committingStore.failAfterStateWrite = new Error("candidate state persistence failed after commit");
+  fixture.live.failSetModel = (model) =>
+    model === priorModel
+      ? new Error(
+          `prior model restoration failed for ${apiKey}; credential ${model.providerCredential}`,
+        )
+      : undefined;
+
+  let caught: unknown;
+  try {
+    await transaction(fixture).apply(candidate, { profileName: "candidate-profile" });
+  } catch (error) {
+    caught = error;
+  }
+
+  assert.ok(caught instanceof ProfileApplyError);
+  assert.match(
+    caught.primaryFailure,
+    /applied-state persistence failure after possible mutation/i,
+  );
+  assert.equal(
+    caught.primaryFailure.includes("prior model restoration failed"),
+    false,
+    "the primary failure must remain distinct from rollback failures",
+  );
+  assert.ok(
+    caught.liveRollbackFailures.some((failure) =>
+      failure.includes("prior model restoration failed"),
+    ),
+  );
+  for (const privateValue of [apiKey, priorModelSecret]) {
+    assert.equal(
+      caught.liveRollbackFailures.every((failure) => !failure.includes(privateValue)),
+      true,
+      "live rollback failures must redact successful authentication credentials and prior model secrets",
+    );
+    assert.equal(
+      caught.message.includes(privateValue),
+      false,
+      "the public failure message must redact successful authentication credentials and prior model secrets",
+    );
+  }
+  await assertExactActiveFile(fixture);
+  assert.deepEqual(await fixture.store.readState(), priorState);
+  assert.equal(fixture.live.currentModel, priorModel);
+  assert.equal(fixture.live.thinkingLevel, "minimal");
+  const [recovery] = await fixture.store.listRecovery();
+  assert.ok(recovery);
+  assert.equal(caught.recoveryPath, recovery.path);
+});
+
+test("reports a sanitized state rollback failure separately after an uncertain state commit", async (t) => {
+  const fixture = await temporaryFixture(
+    t,
+    (root, events) => new CommitThenThrowStateStore(root, events),
+  );
+  const committingStore = fixture.store as CommitThenThrowStateStore;
+  const apiKey = "TASK4_STATE_ROLLBACK_AUTH_API_KEY_MUST_NOT_LEAK";
+  const stateSentinel = "TASK4_STATE_ROLLBACK_SENTINEL_MUST_NOT_LEAK";
+  const candidate = fixture.candidate();
+  fixture.live.addModel("acme", "candidate-model", apiKey);
+  const priorState: AppliedState = {
+    schemaVersion: 1,
+    profileName: "before-state-rollback-failure",
+    appliedSha256: sha256("before-state-rollback-failure"),
+    appliedAt: "2026-07-10T14:08:00.000Z",
+  };
+  await fixture.store.writeState(priorState);
+  fixture.events.length = 0;
+  committingStore.failAfterStateWrite = new Error(
+    `candidate state write failed after commit: ${apiKey} ${stateSentinel}`,
+  );
+  committingStore.failRollbackStateWrite = new Error(
+    `state compensation write failed: ${apiKey} ${stateSentinel}`,
+  );
+
+  let caught: unknown;
+  try {
+    await transaction(fixture).apply(candidate, { profileName: "candidate-profile" });
+  } catch (error) {
+    caught = error;
+  }
+
+  assert.ok(caught instanceof ProfileApplyError);
+  assert.match(
+    caught.primaryFailure,
+    /applied-state persistence failure after possible mutation/i,
+  );
+  assert.equal(
+    caught.primaryFailure.includes("state compensation write failed"),
+    false,
+    "the original state-write failure must remain the primary failure",
+  );
+  assert.ok(caught.stateRollbackFailure);
+  assert.match(caught.stateRollbackFailure, /applied-state rollback failed/i);
+  for (const privateValue of [apiKey, stateSentinel]) {
+    assert.equal(
+      caught.primaryFailure.includes(privateValue),
+      false,
+      "the primary failure must redact state-write secrets",
+    );
+    assert.equal(
+      caught.stateRollbackFailure.includes(privateValue),
+      false,
+      "the state rollback failure must redact state-write secrets",
+    );
+    assert.equal(
+      caught.message.includes(privateValue),
+      false,
+      "the public failure message must redact state-write secrets",
+    );
+  }
+  assert.equal(caught.diskRollbackFailure, undefined);
+  assert.deepEqual(caught.liveRollbackFailures, []);
+  await assertExactActiveFile(fixture);
+  assert.deepEqual(await fixture.store.readState(), priorState);
+  assert.equal(fixture.live.currentModel, fixture.oldModel);
+  assert.equal(fixture.live.thinkingLevel, "minimal");
+  const [recovery] = await fixture.store.listRecovery();
+  assert.ok(recovery);
+  assert.equal(caught.recoveryPath, recovery.path);
 });
