@@ -100,6 +100,7 @@ const restartGuidance =
 export default function modelConfigExtension(pi: PublicExtensionApi): void {
   const preparation = prepareService(getAgentDir());
   let cachedProfileNames: string[] = [];
+  let commandQueue: Promise<void> = Promise.resolve();
 
   void preparation.then((prepared) => {
     if (!prepared.ok) return;
@@ -116,42 +117,46 @@ export default function modelConfigExtension(pi: PublicExtensionApi): void {
     getArgumentCompletions(prefix) {
       return buildCompletions(prefix, cachedProfileNames);
     },
-    handler: async (args, context) => {
-      let command: ModelConfigCommand;
-      try {
-        command = parseModelConfigArgs(args);
-      } catch {
-        context.ui.notify(
-          "Invalid /model-config arguments. Use /model-config help for usage.",
-          "error",
-        );
-        return;
-      }
+    handler: (args, context) => {
+      const invocation = commandQueue.then(async () => {
+        let command: ModelConfigCommand;
+        try {
+          command = parseModelConfigArgs(args);
+        } catch {
+          context.ui.notify(
+            "Invalid /model-config arguments. Use /model-config help for usage.",
+            "error",
+          );
+          return;
+        }
 
-      const prepared = await preparation;
-      if (!prepared.ok) {
-        context.ui.notify(prepared.message, "error");
-        return;
-      }
+        const prepared = await preparation;
+        if (!prepared.ok) {
+          context.ui.notify(prepared.message, "error");
+          return;
+        }
 
-      const { resolved, store } = prepared.service;
-      const transaction = new ProfileTransaction<RuntimeModel>({
-        resolved,
-        adapter: resolved.adapter,
-        store,
-        liveRuntime: adaptLiveRuntime(pi, context),
-        activePath: resolved.configPath,
-        readFileMode: async (path) => (await stat(path)).mode & 0o777,
-        atomicWrite: atomicWriteFile,
+        const { resolved, store } = prepared.service;
+        const transaction = new ProfileTransaction<RuntimeModel>({
+          resolved,
+          adapter: resolved.adapter,
+          store,
+          liveRuntime: adaptLiveRuntime(pi, context),
+          activePath: resolved.configPath,
+          readFileMode: async (path) => (await stat(path)).mode & 0o777,
+          atomicWrite: atomicWriteFile,
+        });
+        const service = new ModelConfigService({ resolved, store, transaction });
+        await service.execute(command, adaptCommandContext(context, command));
+
+        try {
+          cachedProfileNames = await service.listProfileNames();
+        } catch {
+          // Completion refresh is best-effort and must not replace command output.
+        }
       });
-      const service = new ModelConfigService({ resolved, store, transaction });
-      await service.execute(command, adaptCommandContext(context, command));
-
-      try {
-        cachedProfileNames = await service.listProfileNames();
-      } catch {
-        // Completion refresh is best-effort and must not replace command output.
-      }
+      commandQueue = invocation.catch(() => undefined);
+      return invocation;
     },
   });
 }
