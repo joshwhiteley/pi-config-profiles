@@ -49,6 +49,11 @@ class RecordingStore extends ProfileStore {
     super(root, "pi", () => new Date(fixedTime));
   }
 
+  override async readRecovery(recoveryId: string) {
+    this.events.push("recovery-read");
+    return super.readRecovery(recoveryId);
+  }
+
   override async writeRecovery(snapshot: ConfigSnapshot) {
     this.events.push("recovery-write");
     if (this.failRecoveryWrite !== undefined) {
@@ -370,7 +375,7 @@ async function assertStaticLocationRejection(
   });
 }
 
-test("rejects a malformed candidate before recovery, replacement, live mutation, or state persistence", async (t) => {
+test("rejects a malformed named-recovery candidate before reading recovery or applying side effects", async (t) => {
   const fixture = await temporaryFixture(t);
   fixture.live.addModel("acme", "candidate-model", "candidate-key");
   const malformedText = [
@@ -392,12 +397,33 @@ test("rejects a malformed candidate before recovery, replacement, live mutation,
       thinkingLevel: "high",
     },
   };
+  const namedRecovery = await fixture.store.writeRecovery(malformedCandidate);
+  fixture.events.length = 0;
 
-  await assertRedactedRejection(() =>
-    transaction(fixture).apply(malformedCandidate, { profileName: "malformed" }),
+  await assert.rejects(
+    () =>
+      transaction(fixture).apply(malformedCandidate, {
+        recoveryId: namedRecovery.id,
+      } satisfies ApplySource),
+    (error: unknown) => {
+      assert.ok(error instanceof ProfileApplyError);
+      assert.match(error.primaryFailure, /candidate configuration could not be parsed/i);
+      assert.equal(
+        error.message.includes(SECRET_SENTINEL),
+        false,
+        "transaction errors must never expose profile source or secrets",
+      );
+      return true;
+    },
   );
 
-  await assertNoPersistentTransactionEffects(fixture);
+  await assertExactActiveFile(fixture);
+  assert.deepEqual(
+    (await fixture.store.listRecovery()).map((entry) => entry.id),
+    [namedRecovery.id],
+  );
+  assert.equal(await fixture.store.readState(), undefined);
+  assert.deepEqual(fixture.events, []);
   assert.equal(fixture.live.currentModel, fixture.oldModel);
   assert.equal(fixture.live.thinkingLevel, "minimal");
 });
@@ -733,8 +759,9 @@ test("restores a named recovery only after preflight, appends a recovery of the 
     recoveryId: namedRecovery.id,
   } satisfies ApplySource);
 
-  assert.deepEqual(fixture.events.slice(0, 3), [
+  assert.deepEqual(fixture.events.slice(0, 4), [
     "preflight-auth",
+    "recovery-read",
     "recovery-write",
     "active-replace",
   ]);
@@ -1082,6 +1109,7 @@ test("rejects a missing named recovery before creating recovery, replacing disk,
   );
 
   await assertNoPersistentTransactionEffects(fixture);
+  assert.deepEqual(fixture.events, ["preflight-auth", "recovery-read"]);
   assert.equal(fixture.live.currentModel, fixture.oldModel);
   assert.equal(fixture.live.thinkingLevel, "minimal");
 });
@@ -1108,6 +1136,7 @@ test("rejects a candidate that does not match its named recovery before any tran
       }),
     /recovery.*(match|snapshot|source)|(match|snapshot|source).*recovery/i,
   );
+  assert.deepEqual(fixture.events, ["preflight-auth", "recovery-read"]);
 
   await assertExactActiveFile(fixture);
   assert.deepEqual(

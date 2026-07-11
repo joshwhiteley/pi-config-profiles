@@ -105,29 +105,6 @@ export class ProfileTransaction<ModelT> {
       throw this.applyError(error, redactions);
     }
 
-    if (source.recoveryId !== undefined) {
-      let namedRecovery: RecoveryEntry;
-      try {
-        namedRecovery = await this.dependencies.store.readRecovery(source.recoveryId);
-      } catch {
-        throw this.applyError(
-          new Error("Named recovery source is missing or invalid."),
-          redactions,
-        );
-      }
-      if (
-        namedRecovery.metadata.runtime !== candidate.runtime ||
-        namedRecovery.metadata.fileName !== candidate.fileName ||
-        namedRecovery.metadata.sha256 !== candidate.sha256 ||
-        namedRecovery.text !== candidate.text
-      ) {
-        throw this.applyError(
-          new Error("Candidate snapshot does not match the named recovery source."),
-          redactions,
-        );
-      }
-    }
-
     let parsedCandidate: ParsedConfig;
     try {
       parsedCandidate = this.dependencies.adapter.parse(candidate.text);
@@ -167,6 +144,29 @@ export class ProfileTransaction<ModelT> {
         new Error("The selected model is not authenticated."),
         redactions,
       );
+    }
+
+    if (source.recoveryId !== undefined) {
+      let namedRecovery: RecoveryEntry;
+      try {
+        namedRecovery = await this.dependencies.store.readRecovery(source.recoveryId);
+      } catch {
+        throw this.applyError(
+          new Error("Named recovery source is missing or invalid."),
+          redactions,
+        );
+      }
+      if (
+        namedRecovery.metadata.runtime !== candidate.runtime ||
+        namedRecovery.metadata.fileName !== candidate.fileName ||
+        namedRecovery.metadata.sha256 !== candidate.sha256 ||
+        namedRecovery.text !== candidate.text
+      ) {
+        throw this.applyError(
+          new Error("Candidate snapshot does not match the named recovery source."),
+          redactions,
+        );
+      }
     }
 
     let originalBytes: Buffer;
